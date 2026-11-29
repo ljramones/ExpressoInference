@@ -82,7 +82,7 @@ final class MetalGraph implements AutoCloseable {
         norms = Norms.create(device, Precision.FP16, Precision.FP16);
         rope = Rope.create(device, Precision.FP16, Precision.FP16);
         cast = Cast.create(device);
-        quant = QuantizedGemm.create(device, GemmF16.Input.FP16, Precision.FP16);
+        quant = QuantizedGemm.createForFixedDispatches(device, GemmF16.Input.FP16, Precision.FP16);
         headGemm = QuantizedGemm.create(device, GemmF16.Input.FP16, Precision.FP32);
         attention = AttentionF16.create(device, Precision.FP16);
         cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(capacity, PAGE)));
