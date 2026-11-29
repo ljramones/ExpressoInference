@@ -2,7 +2,7 @@
 
 This optional Java 25 module runs the Llama 3.1 8B Instruct Q4_K_M GGUF mapping on native M4 Max Metal. A model holds the 32 distinct layers and Q6_K vocabulary head. A session owns an advancing paged FP16 KV cache. The public API returns complete FP32 logits, accepts application-supplied token IDs, and offers a checkpoint tokenizer for text input. No training or test-harness classes are runtime dependencies.
 
-The module is built independently of the current CPU Maven project. It currently uses the local Step 17 GPU runtime under distinct snapshot coordinates. The most recent public DynamisGPU 1.14.1 predates direct FP16 unpack. The Vectrix dependency follows the tested GPU runtime. To prepare the exact private runtime, first build the GPU checkout, including its native bridge:
+The module is built independently of the current CPU Maven project. It currently uses the local Step 18 GPU runtime under distinct snapshot coordinates. The most recent public DynamisGPU 1.14.1 predates direct FP16 unpack. The Vectrix dependency follows the tested GPU runtime. To prepare the exact private runtime, first build the GPU checkout, including its native bridge:
 
 ```sh
 cd "$DYNAMISGPU"
@@ -12,7 +12,7 @@ python3 scripts/local-runtime.py "$DYNAMISGPU" "$PRIVATE_M2"
 mvn -Dmaven.repo.local="$PRIVATE_M2" package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-cp.txt
 ```
 
-Use a private Maven repository with the build plugins and Vectrix 4.0.0 available. The helper writes three locally built artifacts under `1.15.0-step17-SNAPSHOT`, preserving the coordinates of released artifacts. After packaging, run the public text example from this directory:
+Use a private Maven repository with the build plugins and Vectrix 4.0.0 available. The helper writes three locally built artifacts under `1.15.0-step18-rope-SNAPSHOT`, preserving the coordinates of released artifacts. After packaging, run the public text example from this directory:
 
 ```sh
 NNJAVA_CP="target/nnjava-gguf-metal-0.1.0-SNAPSHOT.jar:$(cat target/runtime-cp.txt)"
@@ -39,6 +39,8 @@ Use `model.session()` to begin an empty sequence. The Java thread that opens the
 - `LlamaModel.Sampler` maintains deterministic sampling state for token-by-token application loops, including continuation from already computed prefix logits.
 - `model.tokenizer()` lazily loads checkpoint vocabulary and merges. Supply a caller-selected chat template if the application needs one.
 - `model.loadTimes()` reports GGUF open and validation, matrix repacking, range checks, buffer upload including its wait, and total ready time. Some initialization, including pipeline compilation, is lazy; time the first token separately.
+
+For a single-token append, the model batches its 64 checked query and key rotations in one submission. Each rotation writes an independent aligned error report. Completion surfaces the first failing operation in encoding order.
 
 ## Numerical evidence and limits
 

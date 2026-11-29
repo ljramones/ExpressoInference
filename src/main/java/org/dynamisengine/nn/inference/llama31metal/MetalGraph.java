@@ -168,15 +168,16 @@ final class MetalGraph implements AutoCloseable {
         }
         (w==head ? headGemm : quant).encode(e,in,w.shape,w.data,out,shape,ep,null,g,residual);
     }
-    private void layer(GpuCommandEncoder e, PagedKvCache.Sequence seq, int i, int start,int m,GpuBuffer in,GpuBuffer out) {
+    private void layer(GpuCommandEncoder e, PagedKvCache.Sequence seq, int i, int start,int m,GpuBuffer in,GpuBuffer out,
+            GpuCommandEncoder.ErrorBatch ropeErrors) {
         Layer b=layers[i];
         norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
         project(e,norm,b.q,q,m,Epilogue.NONE,null,null);
         project(e,norm,b.k,k,m,Epilogue.NONE,null,null);
         project(e,norm,b.v,v,m,Epilogue.NONE,null,null);
         // GGUF Q and K rows are already permuted to the GGML adjacent-pair convention.
-        rope.encode(e,q,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED));
-        rope.encode(e,k,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED));
+        rope.encode(e,q,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),ropeErrors);
+        rope.encode(e,k,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),ropeErrors);
         cache.write(e,i,seq,start,kr,v,m,HD,KD);
         var shape=new AttentionF16.Shape(H,m,start+m,HD,(float)(1/Math.sqrt(HD)),true,KV,start+m);
         if (m==1) {
@@ -217,7 +218,8 @@ final class MetalGraph implements AutoCloseable {
                 e.upload(dst, input.array()).upload(p, pos.array());
             }
             cache.reserve(e, seq, count);
-            for (int i=0; i<layers.length; i++) layer(e, seq, i, start, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0);
+            var ropeErrors = count == 1 ? e.batchErrors(layers.length * 2) : null;
+            for (int i=0; i<layers.length; i++) layer(e, seq, i, start, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, ropeErrors);
             var reads = new GpuReadback[outputs.length];
             for (int j=0; j<outputs.length; j++) {
                 try (var row = x0.slice(2L * D * outputs[j], 2L * D)) {
