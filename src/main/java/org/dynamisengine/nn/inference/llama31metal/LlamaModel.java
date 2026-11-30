@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.Objects;
 import java.util.SplittableRandom;
+import org.dynamisengine.gpu.api.compute.ComputeException;
 import org.dynamisengine.gpu.api.compute.GpuDevice;
 import org.dynamisengine.gpu.metal.MetalProvider;
 import org.dynamisengine.gpu.primitives.PagedKvCache;
@@ -187,7 +188,15 @@ public final class LlamaModel implements AutoCloseable {
             }
             if (!pack.isEmpty()) ingestGroup(pack);
         } catch (RuntimeException | Error failure) {
-            for (var q : inputs) q.close();
+            try {
+                if (isolatedFailure(failure)) {
+                    for (var q : inputs) q.close();
+                } else {
+                    close();
+                }
+            } catch (RuntimeException | Error closing) {
+                failure.addSuppressed(closing);
+            }
             throw failure;
         }
     }
@@ -199,6 +208,11 @@ public final class LlamaModel implements AutoCloseable {
         // authorize a precision change that their individual projections would not have selected.
         graph.append(inputs, new int[0], false);
         for (var q : pack) q.state = QuestionState.INGESTED;
+    }
+
+    private static boolean isolatedFailure(Throwable failure) {
+        return failure instanceof ComputeException e && (e.code() == ComputeException.Code.RESOURCE_EXHAUSTED
+                || e.code() == ComputeException.Code.KERNEL_ERROR);
     }
 
     private enum QuestionState { NEW, INGESTED, COMPLETE, CANCELLED }
@@ -237,7 +251,12 @@ public final class LlamaModel implements AutoCloseable {
                     state = QuestionState.COMPLETE;
                     return result;
                 } catch (RuntimeException | Error failure) {
-                    close();
+                    try {
+                        if (isolatedFailure(failure)) close();
+                        else LlamaModel.this.close();
+                    } catch (RuntimeException | Error closing) {
+                        failure.addSuppressed(closing);
+                    }
                     throw failure;
                 }
             }
@@ -371,7 +390,10 @@ public final class LlamaModel implements AutoCloseable {
                     return appendTo(sequence, ids, rows);
                 } catch (RuntimeException | Error failure) {
                     // A failed command can leave the GPU or reserved KV pages partially advanced.
-                    try { LlamaModel.this.close(); }
+                    try {
+                        if (sessions.size() > 1 && isolatedFailure(failure)) close();
+                        else LlamaModel.this.close();
+                    }
                     catch (RuntimeException | Error closing) { failure.addSuppressed(closing); }
                     throw failure;
                 }
