@@ -60,3 +60,27 @@ python3 "$DYNAMISGPU/scripts/with-benchmark-lock.py" -- python3 scripts/checkpoi
 ```
 
 Choose a matching 4,224- or 32,896-row token CSV. Oracle captures use the naming scheme `logits-{position}.f32` with little-endian FP32 values. The native check covers prefix end and decode offsets 0, 63, 64 and 127, plus the four early 4K positions when those reference vectors exist. An optional same-precision NNJava capture must match bit for bit. A positive `--seconds` extends the teacher-forced cycles. `--generation-cycles` and `--generation-seconds` independently set the autoregressive interval. Each trajectory starts from the retained 4K/32K prefix and its last computed logits, uses temperature 0.7 with a recorded seed, and stops at 128 tokens or a native EOG. Every token is selected from the previous model output, fed back into the model and followed by a complete host logit copy. The rate uses actual tokens divided by generation-loop wall time, excluding prefix setup, truncation and CSV writes. The first selection time measures sampling from resident prefix logits; the first complete step also includes the decode of that sampled token. Per-cycle and per-token CSVs expose variation. `model.loadTimes()`, first-call measurement and prefix timing cover startup and time to the first prompt-conditioned logits separately. Machine state and context depth affect throughput.
+
+### Opt-in private questions on a resident Metal model
+
+The model owner can fork a committed prefix, stage private questions together, and deliver each request's full FP32 logits as soon as its own final token finishes. The existing exclusive `session()` and ordinary `prefill`, `append`, and `decode` remain available. `openSession(precision)` starts an independent sequence. `Session.fork(precision)` shares its parent's committed pages. The precision may be narrowed on a fork. A caller that will allow reconstruction must enable it when opening the model.
+
+```java
+try (var model = LlamaModel.open(path, capacity);
+     var prefix = model.session()) {
+    prefix.append(documentIds);
+    var packed = LlamaModel.PrefillPrecision.PACKED;
+    try (var alice = prefix.fork(packed); var bob = prefix.fork(packed);
+         var a = alice.question(aliceQuestionIds); var b = bob.question(bobQuestionIds)) {
+        model.ingestQuestions(List.of(a, b));
+        deliverToAlice(a.finish());
+        deliverToBob(b.finish());
+    }
+}
+```
+
+A question owns a tentative copy-on-write sequence until `finish()` commits successfully. Closing the question cancels it and keeps that session's committed prefix available for retry. Closing the session cancels any pending question. As with other model operations, run these actions on the device owner thread. Caller-created tasks can send requests and cancellations to that thread. The caller chooses arrival grouping, the waiting deadline, and delivery order. All active sequences share the configured page pool. Account for private suffix pages and copies of a partly filled final prefix page when choosing capacity.
+
+Short private prompts can share one checked GPU submission. Each branch carries separate positions, a causal attention context, and its KV writes. Each caller then finishes its last token independently. Groups larger than the 512-row workspace are processed in successive submissions. A single-token question goes directly to its final decode. Individual prompts of at least 512 tokens take the ordinary chunked prefill path so every complete 512-row chunk keeps that caller's precision decision. Combining individually short inputs never authorizes FP16 weight reconstruction. Different packed row counts can select different ordinary quantized GEMM reductions. Use individual session prefill when a test requires its exact original bit pattern.
+
+With the matching runtime and a qualified local M4 Max checkpoint, `mvn -Dnnjava.test.gguf=/absolute/path/model.gguf -Dtest=PackedQuestionsHardwareTest test` exercises the hardware path.

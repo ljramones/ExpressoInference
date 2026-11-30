@@ -2,7 +2,11 @@ package org.dynamisengine.nn.inference.llama31metal;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.Objects;
 import java.util.SplittableRandom;
 import org.dynamisengine.gpu.api.compute.GpuDevice;
@@ -10,8 +14,7 @@ import org.dynamisengine.gpu.metal.MetalProvider;
 import org.dynamisengine.gpu.primitives.PagedKvCache;
 
 /**
- * Resident Llama 3.1 8B Q4_K_M weights for native Metal. One synchronous session owns the KV
- * cache and reusable scratch at a time. The thread that opens the model owns inference and closure.
+ * Resident Llama 3.1 8B Q4_K_M weights for native Metal. Sessions share immutable weights and reuse the device scratch on one owner thread. The thread that opens the model owns inference and closure.
  * Closing the session releases its pages for the next session.
  * The caller owns all returned FP32 logits. Text and token-ID callers use the same inference path.
  */
@@ -27,7 +30,8 @@ public final class LlamaModel implements AutoCloseable {
     private final MetalGraph graph;
     private final int capacity;
     private final LoadTimes times;
-    private Session active;
+    private final Set<Session> sessions = new HashSet<>();
+    private final PrefillPrecision loadPrecision;
     private boolean closed;
     private LlamaTokenizer tokenizer;
 
@@ -50,7 +54,7 @@ public final class LlamaModel implements AutoCloseable {
             var graph = new MetalGraph(device, file, capacity, allow);
             graph.prefillReconstruction(allow);
             var times = new LoadTimes(System.nanoTime()-start, openNs, graph.repackNs(), graph.uploadNs(), graph.rangeNs());
-            return new LlamaModel(file, device, graph, capacity, times);
+            return new LlamaModel(file, device, graph, capacity, times, precision);
         } catch (RuntimeException | Error failure) {
             try {
                 if (device != null) device.close();
@@ -63,7 +67,8 @@ public final class LlamaModel implements AutoCloseable {
         }
     }
 
-    private LlamaModel(Gguf file, GpuDevice device, MetalGraph graph, int capacity, LoadTimes times) {
+    private LlamaModel(Gguf file, GpuDevice device, MetalGraph graph, int capacity, LoadTimes times, PrefillPrecision precision) {
+        this.loadPrecision = precision;
         this.file = file;
         this.device = device;
         this.graph = graph;
@@ -127,10 +132,132 @@ public final class LlamaModel implements AutoCloseable {
     }
     public synchronized Session session() {
         requireOpen();
-        if (active != null) throw new IllegalStateException("Close the live session before opening another");
-        active = new Session(graph.sequence());
-        return active;
+        if (!sessions.isEmpty()) throw new IllegalStateException("Close the live sessions before opening another");
+        return openSession(loadPrecision);
     }
+
+    /** Opt in to an independent session sharing this model's page pool and owner thread. */
+    public synchronized Session openSession(PrefillPrecision precision) {
+        requireOpen();
+        checkPrecision(precision);
+        return register(graph.sequence(), precision);
+    }
+
+    private void checkPrecision(PrefillPrecision precision) {
+        Objects.requireNonNull(precision);
+        if (precision == PrefillPrecision.ALLOW_FP16_AT_512 && precision != loadPrecision) {
+            throw new IllegalArgumentException("This model was opened for packed weights only");
+        }
+    }
+
+    private Session register(PagedKvCache.Sequence seq, PrefillPrecision precision) {
+        Session session = new Session(seq, precision);
+        sessions.add(session);
+        return session;
+    }
+
+    /**
+     * Ingest the private rows of ready requests. Each owner calls PendingQuestion.finish() to independently
+     * receive the last token's logits. Closing a handle discards its tentative KV writes. No deadline or
+     * automatic queue is imposed. A model-owner thread may batch requests with independent prefixes.
+     */
+    public synchronized void ingestQuestions(List<PendingQuestion> questions) {
+        requireOpen();
+        List<PendingQuestion> inputs = List.copyOf(questions);
+        Set<PendingQuestion> unique = new HashSet<>();
+        for (var q : inputs) {
+            if (q.model() != this || !unique.add(q)) throw new IllegalArgumentException("Foreign or duplicate question");
+            if (q.state == QuestionState.COMPLETE) throw new IllegalStateException("Question already delivered");
+        }
+        var pack = new ArrayList<PendingQuestion>();
+        int rows = 0;
+        try {
+            for (var q : inputs) {
+                if (q.state != QuestionState.NEW) continue;
+                int privateRows = q.ids.length - 1;
+                // Whole chunks use the ordinary per-session selector, including a final 512-row chunk.
+                if (q.ids.length >= MetalGraph.BATCH || privateRows == 0) continue;
+                if (rows + privateRows > MetalGraph.BATCH) {
+                    ingestGroup(pack);
+                    pack.clear();
+                    rows = 0;
+                }
+                pack.add(q);
+                rows += privateRows;
+            }
+            if (!pack.isEmpty()) ingestGroup(pack);
+        } catch (RuntimeException | Error failure) {
+            for (var q : inputs) q.close();
+            throw failure;
+        }
+    }
+
+    private void ingestGroup(List<PendingQuestion> pack) {
+        List<MetalGraph.Input> inputs = new ArrayList<>(pack.size());
+        for (var q : pack) inputs.add(new MetalGraph.Input(q.staged, q.ids, 0, q.ids.length - 1));
+        // Each participating request has fewer than 512 rows. Adding rows across callers must never
+        // authorize a precision change that their individual projections would not have selected.
+        graph.append(inputs, new int[0], false);
+        for (var q : pack) q.state = QuestionState.INGESTED;
+    }
+
+    private enum QuestionState { NEW, INGESTED, COMPLETE, CANCELLED }
+
+    /** A cancellable private prompt on a specific session. Operate it on the model owner thread. */
+    public final class PendingQuestion implements AutoCloseable {
+        private final Session session;
+        private PagedKvCache.Sequence staged;
+        private final int[] ids;
+        private QuestionState state = QuestionState.NEW;
+
+        private PendingQuestion(Session session, int[] ids) {
+            this.session = session;
+            this.ids = ids;
+            staged = graph.fork(session.sequence);
+        }
+
+        private LlamaModel model() { return LlamaModel.this; }
+
+        /** Evaluate remaining rows, commit this branch, and return its caller-owned full vocabulary. */
+        public float[] finish() {
+            synchronized (LlamaModel.this) {
+                requireOpen();
+                if (session.pending != this) throw new IllegalStateException("Question is no longer pending");
+                try {
+                    float[] result;
+                    if (state == QuestionState.INGESTED || ids.length == 1) {
+                        result = graph.append(staged, ids, ids.length - 1, 1, new int[]{0}, false)[0];
+                    } else {
+                        result = session.appendTo(staged, ids, new int[]{ids.length - 1})[0];
+                    }
+                    session.sequence.close();
+                    session.sequence = staged;
+                    staged = null;
+                    session.pending = null;
+                    state = QuestionState.COMPLETE;
+                    return result;
+                } catch (RuntimeException | Error failure) {
+                    close();
+                    throw failure;
+                }
+            }
+        }
+
+        /** Cancel before or after packed ingestion. The original session retains its committed position. */
+        @Override public void close() {
+            synchronized (LlamaModel.this) {
+                requireOwner(owner);
+                if (staged == null) return;
+                try { staged.close(); }
+                finally {
+                    staged = null;
+                    session.pending = null;
+                    state = QuestionState.CANCELLED;
+                }
+            }
+        }
+    }
+
     private void requireOpen() {
         requireOwner(owner);
         if (closed) throw new IllegalStateException("Model is closed");
@@ -147,7 +274,7 @@ public final class LlamaModel implements AutoCloseable {
             if (!closed) {
                 closed = true;
                 try {
-                    if (active != null) active.close();
+                    for (Session session : List.copyOf(sessions)) session.close();
                 } finally {
                     try { graph.close(); }
                     finally { file.close(); }
@@ -177,13 +304,44 @@ public final class LlamaModel implements AutoCloseable {
 
     /** Single-owner KV sequence. GPU operations stay on the thread that opened the resident model. */
     public final class Session implements AutoCloseable {
-        private final PagedKvCache.Sequence sequence;
-        private Session(PagedKvCache.Sequence sequence) { this.sequence=sequence; }
-        private void usable() {
-            requireOpen();
-            if (active!=this) throw new IllegalStateException("Session is closed");
+        private PagedKvCache.Sequence sequence;
+        private final PrefillPrecision precision;
+        private PendingQuestion pending;
+
+        private Session(PagedKvCache.Sequence sequence, PrefillPrecision precision) {
+            this.sequence = sequence;
+            this.precision = precision;
         }
-        public int position() { synchronized (LlamaModel.this) { usable(); return sequence.tokens(); } }
+
+        /** Fork the committed prefix. The cache copies a shared partial page on its first write. */
+        public Session fork(PrefillPrecision precision) {
+            synchronized (LlamaModel.this) {
+                usable();
+                checkPrecision(precision);
+                return register(graph.fork(sequence), precision);
+            }
+        }
+
+        /** Prepare one private question. Close its handle to cancel, or finish it to commit. */
+        public PendingQuestion question(int[] input) {
+            synchronized (LlamaModel.this) {
+                usable();
+                int[] ids = input.clone();
+                checkRequest(ids, new int[0], capacity - sequence.tokens());
+                pending = new PendingQuestion(this, ids);
+                return pending;
+            }
+        }
+        private void requireLive() {
+            requireOpen();
+            if (!sessions.contains(this)) throw new IllegalStateException("Session is closed");
+        }
+        private void usable() {
+            requireLive();
+            if (pending != null) throw new IllegalStateException("Finish or cancel the pending question first");
+        }
+        /** Committed position; staged private rows become visible when their question finishes. */
+        public int position() { synchronized (LlamaModel.this) { requireLive(); return sequence.tokens(); } }
 
         /** Discard tokens after retainedTokens and keep the existing prefix in GPU memory. */
         public void truncate(int retainedTokens) {
@@ -209,19 +367,8 @@ public final class LlamaModel implements AutoCloseable {
                 usable();
                 int[] ids=input.clone(), rows=outputOffsets.clone();
                 checkRequest(ids, rows, capacity-sequence.tokens());
-                float[][] outputs=new float[rows.length][];
-                int next=0;
                 try {
-                    for (int offset=0;offset<ids.length;offset+=512) {
-                        int count=Math.min(512,ids.length-offset);
-                        int first=next;
-                        while(next<rows.length && rows[next]<offset+count) next++;
-                        int[] local=new int[next-first];
-                        for (int j=0;j<local.length;j++) local[j]=rows[first+j]-offset;
-                        var result=graph.append(sequence,ids,offset,count,local);
-                        System.arraycopy(result,0,outputs,first,local.length);
-                    }
-                    return outputs;
+                    return appendTo(sequence, ids, rows);
                 } catch (RuntimeException | Error failure) {
                     // A failed command can leave the GPU or reserved KV pages partially advanced.
                     try { LlamaModel.this.close(); }
@@ -229,6 +376,21 @@ public final class LlamaModel implements AutoCloseable {
                     throw failure;
                 }
             }
+        }
+
+        private float[][] appendTo(PagedKvCache.Sequence target, int[] ids, int[] rows) {
+            float[][] outputs=new float[rows.length][];
+            int next=0;
+            for (int offset=0;offset<ids.length;offset+=MetalGraph.BATCH) {
+                int count=Math.min(MetalGraph.BATCH,ids.length-offset);
+                int first=next;
+                while(next<rows.length && rows[next]<offset+count) next++;
+                int[] local=new int[next-first];
+                for (int j=0;j<local.length;j++) local[j]=rows[first+j]-offset;
+                var result=graph.append(target, ids, offset, count, local, precision == PrefillPrecision.ALLOW_FP16_AT_512);
+                System.arraycopy(result,0,outputs,first,local.length);
+            }
+            return outputs;
         }
 
         /**
@@ -260,8 +422,8 @@ public final class LlamaModel implements AutoCloseable {
         @Override public void close() {
             synchronized (LlamaModel.this) {
                 requireOwner(owner);
-                if(active!=this) return;
-                try { sequence.close(); } finally { active=null; }
+                if (!sessions.remove(this)) return;
+                try { if (pending != null) pending.close(); } finally { sequence.close(); }
             }
         }
     }

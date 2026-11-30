@@ -14,7 +14,8 @@ import org.dynamisengine.gpu.primitives.GemmF16.Epilogue;
 /** A synchronous, checked Llama 3.1 8B GGUF inference session for the public single-sequence Metal adapter. */
 final class MetalGraph implements AutoCloseable {
     static final int D = 4096, H = 32, KV = 8, HD = 128, KD = KV * HD, F = 14336, VOCAB = 128256;
-    private static final int PAGE = 64, BATCH = 512;
+    private static final int PAGE = 64;
+    static final int BATCH = 512;
     private static final GemmF16.Shape FFN_DECODE = GemmF16.Shape.ofTransposedB(1, F, D, 1, 0);
     private static final Duration TIMEOUT = Duration.ofMinutes(4);
     private final GpuDevice device;
@@ -157,75 +158,114 @@ final class MetalGraph implements AutoCloseable {
         if (!s.await(TIMEOUT)) throw new IllegalStateException("Metal submission timed out");
     }
     PagedKvCache.Sequence sequence() { return cache.newSequence(); }
+    PagedKvCache.Sequence fork(PagedKvCache.Sequence seq) { return cache.fork(seq); }
     void truncate(PagedKvCache.Sequence sequence, int tokens) { cache.truncate(sequence, tokens); }
 
-    private void project(GpuCommandEncoder e, GpuBuffer in, Weight w, GpuBuffer out, int m, Epilogue ep, GpuBuffer g, GpuBuffer residual) {
+    private void project(GpuCommandEncoder e, GpuBuffer in, Weight w, GpuBuffer out, int m, Epilogue ep, GpuBuffer g, GpuBuffer residual, boolean reconstruct) {
         var shape=GemmF16.Shape.ofTransposedB(m,w.shape.rows(),w.shape.cols(),1,0);
-        if (m == BATCH && directPrefill && w != head && w.safeHalf()) {
+        if (m == BATCH && reconstruct && directPrefill && w != head && w.safeHalf()) {
             unpack.unpackF16(e, w.shape(), w.data(), directScratch);
             dense.encode(e, in, directScratch, out, shape, ep, null, g, residual);
             return;
         }
         (w==head ? headGemm : quant).encode(e,in,w.shape,w.data,out,shape,ep,null,g,residual);
     }
-    private void layer(GpuCommandEncoder e, PagedKvCache.Sequence seq, int i, int start,int m,GpuBuffer in,GpuBuffer out,
-            GpuCommandEncoder.ErrorBatch ropeErrors) {
+    private record Rows(PagedKvCache.Sequence sequence, int start, int offset, int count) {}
+
+    private void layer(GpuCommandEncoder e, List<Rows> segments, int i, int m, GpuBuffer in, GpuBuffer out,
+            GpuCommandEncoder.ErrorBatch ropeErrors, boolean reconstruct) {
         Layer b=layers[i];
         norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
-        project(e,norm,b.q,q,m,Epilogue.NONE,null,null);
-        project(e,norm,b.k,k,m,Epilogue.NONE,null,null);
-        project(e,norm,b.v,v,m,Epilogue.NONE,null,null);
+        project(e,norm,b.q,q,m,Epilogue.NONE,null,null,reconstruct);
+        project(e,norm,b.k,k,m,Epilogue.NONE,null,null,reconstruct);
+        project(e,norm,b.v,v,m,Epilogue.NONE,null,null,reconstruct);
         // GGUF Q and K rows are already permuted to the GGML adjacent-pair convention.
         rope.encode(e,q,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),ropeErrors);
         rope.encode(e,k,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),ropeErrors);
-        cache.write(e,i,seq,start,kr,v,m,HD,KD);
-        var shape=new AttentionF16.Shape(H,m,start+m,HD,(float)(1/Math.sqrt(HD)),true,KV,start+m);
-        if (m==1) {
-            attention.encode(e,qr,cache,i,seq,tokenOutput,shape);
-        } else {
-            var headView=StridedView.of(0,new long[]{H,m,HD},new long[]{HD,D,1});
-            var headDest=StridedView.of(0,new long[]{H,m,HD},new long[]{(long)m*HD,HD,1});
-            cast.cast(e,Cast.Type.FP16,Cast.Type.FP16,qr,headView,heads,headDest);
-            attention.encode(e,heads,cache,i,seq,attnOutput,shape);
-            var tokenView=StridedView.of(0,new long[]{m,H,HD},new long[]{HD,(long)m*HD,1});
-            var tokenDest=StridedView.of(0,new long[]{m,H,HD},new long[]{D,HD,1});
-            cast.cast(e,Cast.Type.FP16,Cast.Type.FP16,attnOutput,tokenView,tokenOutput,tokenDest);
+        for (Rows segment : segments) {
+            if (segments.size() == 1) {
+                attend(e, i, segment, kr, v, qr, tokenOutput);
+            } else {
+                try (var keyRows = kr.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
+                     var valueRows = v.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
+                     var queryRows = qr.slice(2L * D * segment.offset(), 2L * D * segment.count());
+                     var outputRows = tokenOutput.slice(2L * D * segment.offset(), 2L * D * segment.count())) {
+                    attend(e, i, segment, keyRows, valueRows, queryRows, outputRows);
+                }
+            }
         }
-        project(e,tokenOutput,b.o,mid,m,Epilogue.NONE.withResidual(),null,in);
+        project(e,tokenOutput,b.o,mid,m,Epilogue.NONE.withResidual(),null,in,reconstruct);
         norms.encode(e,Norms.Kind.RMS,mid,null,null,b.n2,null,norm,Norms.Shape.of(m,D,epsilon));
         // GGUF validation fixes both weights to the same Q4_K dimensions. Respect a caller's reproducible TILED policy.
         if (m == 1 && quant.algorithm(FFN_DECODE, b.up.shape) == QuantizedGemm.Algorithm.SKINNY) {
             quant.encodeFusedQ4kUpGate(e, norm, b.up.shape, b.up.data, b.gate.shape, b.gate.data, gate);
         } else {
-            project(e,norm,b.up,up,m,Epilogue.NONE,null,null);
-            project(e,norm,b.gate,gate,m,Epilogue.NONE.withActivation(Epilogue.Activation.SILU).withGate(),up,null);
+            project(e,norm,b.up,up,m,Epilogue.NONE,null,null,reconstruct);
+            project(e,norm,b.gate,gate,m,Epilogue.NONE.withActivation(Epilogue.Activation.SILU).withGate(),up,null,reconstruct);
         }
-        project(e,gate,b.down,out,m,Epilogue.NONE.withResidual(),null,mid);
+        project(e,gate,b.down,out,m,Epilogue.NONE.withResidual(),null,mid,reconstruct);
     }
 
+    private void attend(GpuCommandEncoder e, int i, Rows segment, GpuBuffer keyRows, GpuBuffer valueRows,
+            GpuBuffer queryRows, GpuBuffer outputRows) {
+        int m = segment.count(), start = segment.start();
+        var seq = segment.sequence();
+        cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD);
+        var shape=new AttentionF16.Shape(H,m,start+m,HD,(float)(1/Math.sqrt(HD)),true,KV,start+m);
+        if (m==1) {
+            attention.encode(e,queryRows,cache,i,seq,outputRows,shape);
+        } else {
+            var headView=StridedView.of(0,new long[]{H,m,HD},new long[]{HD,D,1});
+            var headDest=StridedView.of(0,new long[]{H,m,HD},new long[]{(long)m*HD,HD,1});
+            cast.cast(e,Cast.Type.FP16,Cast.Type.FP16,queryRows,headView,heads,headDest);
+            attention.encode(e,heads,cache,i,seq,attnOutput,shape);
+            var tokenView=StridedView.of(0,new long[]{m,H,HD},new long[]{HD,(long)m*HD,1});
+            var tokenDest=StridedView.of(0,new long[]{m,H,HD},new long[]{D,HD,1});
+            cast.cast(e,Cast.Type.FP16,Cast.Type.FP16,attnOutput,tokenView,outputRows,tokenDest);
+        }
+    }
+
+    record Input(PagedKvCache.Sequence sequence, int[] ids, int offset, int count) {}
+
     /** Validated input and output rows are relative to this caller's array and this batch respectively. */
-    float[][] append(PagedKvCache.Sequence seq, int[] ids, int offset, int count, int[] outputs) {
-        int start = seq.tokens();
+    float[][] append(PagedKvCache.Sequence seq, int[] ids, int offset, int count, int[] outputs, boolean reconstruct) {
+        return append(List.of(new Input(seq, ids, offset, count)), outputs, reconstruct);
+    }
+
+    /** The session layer validates token IDs, positions and capacity before submitting. */
+    float[][] append(List<Input> inputs, int[] outputs, boolean reconstruct) {
+        int count = 0;
+        var segments = new ArrayList<Rows>(inputs.size());
+        for (var segment : inputs) {
+            if (segment.count() <= 0) throw new IllegalArgumentException("Empty packed segment");
+            segments.add(new Rows(segment.sequence(), segment.sequence().tokens(), count, segment.count()));
+            count = Math.addExact(count, segment.count());
+        }
+        if (count == 0 || count > BATCH) throw new IllegalArgumentException("Invalid packed row count");
         var input = ByteBuffer.allocate(2 * D * count).order(ByteOrder.LITTLE_ENDIAN);
         var pos = ByteBuffer.allocate(4 * count).order(ByteOrder.LITTLE_ENDIAN);
-        for (int i = 0; i < count; i++) {
-            for (float value : file.embedding(ids[offset+i])) input.putShort(Float.floatToFloat16(value));
-            pos.putInt(start+i);
+        for (var segment : inputs) {
+            for (int i = 0; i < segment.count(); i++) {
+                for (float value : file.embedding(segment.ids()[segment.offset() + i])) {
+                    input.putShort(Float.floatToFloat16(value));
+                }
+                pos.putInt(segment.sequence().tokens()+i);
+            }
         }
         var result = new float[outputs.length][];
         try (var e = device.encoder()) {
             try (var dst = x0.slice(0, input.capacity()); var p = positions.slice(0, pos.capacity())) {
                 e.upload(dst, input.array()).upload(p, pos.array());
             }
-            cache.reserve(e, seq, count);
+            for (var segment : segments) cache.reserve(e, segment.sequence(), segment.count());
             var ropeErrors = count == 1 ? e.batchErrors(layers.length * 2) : null;
-            for (int i=0; i<layers.length; i++) layer(e, seq, i, start, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, ropeErrors);
+            for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, ropeErrors, reconstruct);
             var reads = new GpuReadback[outputs.length];
             for (int j=0; j<outputs.length; j++) {
                 try (var row = x0.slice(2L * D * outputs[j], 2L * D)) {
                     norms.encode(e, Norms.Kind.RMS, row, null, null, finalNorm, null, norm, Norms.Shape.of(1,D,epsilon));
                 }
-                project(e, norm, head, logits, 1, Epilogue.NONE, null, null);
+                project(e, norm, head, logits, 1, Epilogue.NONE, null, null,reconstruct);
                 reads[j] = e.download(logits);
             }
             try (var submission = device.queue().submit(e)) {
