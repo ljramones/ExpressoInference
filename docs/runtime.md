@@ -2,11 +2,11 @@
 
 | Artifact | Version | Source |
 |---|---|---|
-| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | 0.1.0-SNAPSHOT | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) at commit `cf25b469` (built by `.github/scripts/install-bundles.sh` until released) |
-| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | 2.0.0-alpha.4 | DynamisGPU GitHub release `v2.0.0-alpha.4` (bundle SHA-256 `15b4fbac0cb32e8b…`) |
-| `org.dynamisengine:vectrix-core` | 5.0.0-alpha.2 | Vectrix GitHub release `v5.0.0-alpha.2` (bundle SHA-256 `70b2fe2cc1d1b4d8…`) |
+| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | 0.1.0 | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.1.0` (bundle SHA-256 `26b875bd874cd869…`) |
+| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | 2.0.0 | DynamisGPU GitHub release `v2.0.0` (bundle SHA-256 `d067e34a94709a59…`) |
+| `org.dynamisengine:vectrix-core` | 5.0.0 | Vectrix GitHub release `v5.0.0` (bundle SHA-256 `b68f1539d3c6d378…`) |
 
-ExpressoInference owns the model graph, GGUF reader, tokenizer, session and sampling orchestration. DynamisMLKernels owns the LLM kernels and shaders (quantized GEMM, paged FP16 attention and KV cache, RoPE, norms, sampling); NNJava uses the same kernels and neither product depends on the other. DynamisGPU owns device access, general kernels and the native Metal bridge. The DynamisGPU and Vectrix pins move to their final 2.0.0 and 5.0.0 releases when those are published.
+ExpressoInference owns the model graph, GGUF reader, tokenizer, session and sampling orchestration. DynamisMLKernels owns the LLM kernels and shaders (quantized GEMM, paged FP16 attention and KV cache, RoPE, norms, sampling); NNJava uses the same kernels and neither product depends on the other. DynamisGPU owns device access, general kernels and the native Metal bridge.
 
 ## DynamisGPU 2.0 qualification
 
@@ -29,6 +29,12 @@ Paired timing (campaign 4): same machine and protocol as below, four ABBA pairs 
 | 32K prefix setup, tok/s | 345.9 | 334.8 | −3.20% | 0/4 |
 
 The 32K decode cost is outside 1.17.1's run-to-run range and consistent across pairs. It traces to NNJava `801165c` (2026-12-06), which regenerated the decode attention shaders and replaced a split cap with an online chunk loop; the kernels carry that change into DynamisMLKernels. It is not fixed yet. The move from NNJava's kernel modules to DynamisMLKernels changed no class or shader: all 410 GPU and 26 CPU JAR entries are byte-identical apart from Maven metadata, so these results carry over to the DynamisMLKernels build.
+
+**Final releases (2026-12-08).** On Vectrix 5.0.0, DynamisGPU 2.0.0 and DynamisMLKernels 0.1.0:
+- the unit tests, `PackedQuestionsHardwareTest` and tokenizer parity pass;
+- all nine 4K positions pass the llama.cpp gates and are byte-identical to the qualified engine capture.
+
+None of these releases changes a class or shader the engine uses relative to the alpha builds qualified above.
 
 ## DynamisGPU 1.17.1 (previous runtime)
 

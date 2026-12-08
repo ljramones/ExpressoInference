@@ -17,11 +17,6 @@ install_bundle() {
 }
 mkdir -p "$repository"
 install_bundle dynamis-parent dynamis-parent 1.0.1 255cb2855ca4829ac965c10b99d61c046fd1b9b4b0f46ddaaade1c54ed761bff
-install_bundle vectrix vectrix 5.0.0-alpha.2 70b2fe2cc1d1b4d83f90b865f2b1884023fcf4bd42ba8f69a517fea0303cfaca
-install_bundle DynamicGPU dynamisgpu 2.0.0-alpha.4 15b4fbac0cb32e8b98f1c69bbef6c797a9d2856b8e627c634c53bf8845420d5f
-
-# DynamisMLKernels has no release yet: build and install it from a pinned commit into the same repository.
-kernels_commit=cf25b46920cdfd434fd905e07f61b3976b0954a4
-git -c advice.detachedHead=false clone --quiet --filter=blob:none https://github.com/ljramones/DynamisMLKernels.git "$scratch/kernels"
-git -C "$scratch/kernels" checkout --quiet "$kernels_commit"
-mvn -B -ntp -q -f "$scratch/kernels/pom.xml" "-Dmaven.repo.local=$repository" -DskipTests install
+install_bundle vectrix vectrix 5.0.0 b68f1539d3c6d378c284ad8fdbdb80ebe1d355f149e194656d60b039878902c2
+install_bundle DynamicGPU dynamisgpu 2.0.0 d067e34a94709a59e8fcbb2c49088a8c465ac789c17f8bc57d47161d7ac70ab0
+install_bundle DynamisMLKernels dynamis-ml-kernels 0.1.0 26b875bd874cd869fed8f7dcb458bb3f4bfe95295f4434d227790ab4c0eb27df
