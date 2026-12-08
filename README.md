@@ -1,22 +1,61 @@
-# NNJava GGUF Metal inference
+# ExpressoInference
 
-This optional Java 25 module runs the Llama 3.1 8B Instruct Q4_K_M GGUF mapping on native M4 Max Metal. A model holds the 32 distinct layers and Q6_K vocabulary head. A session owns an advancing paged FP16 KV cache. The public API returns complete FP32 logits, accepts application-supplied token IDs, and offers a checkpoint tokenizer for text input. No training or test-harness classes are runtime dependencies.
+ExpressoInference is a standalone Java 25 inference engine. It runs the Llama 3.1 8B Instruct Q4_K_M GGUF mapping on native Apple M4 Max Metal. A model holds the 32 distinct layers and the Q6_K vocabulary head. A session owns an advancing paged FP16 KV cache. The public API returns complete FP32 logits, accepts application-supplied token IDs and offers the checkpoint's own tokenizer for text input.
 
-The module is built independently of the current CPU Maven project. It currently uses the local Step 18 GPU runtime under distinct snapshot coordinates. The most recent public DynamisGPU 1.14.1 predates direct FP16 unpack. The Vectrix dependency follows the tested GPU runtime. To prepare the exact private runtime, first build the GPU checkout, including its native bridge:
+The engine has no dependency on the NNJava framework, its training stack or NNJavaBridge. Applications that build or train models with NNJava can use the optional [NNJavaBridge](https://github.com/ljramones/NNJavaBridge) adapter. This repository was split out of NNJava; [docs/provenance.md](docs/provenance.md) records the source commit and history, and [docs/migration.md](docs/migration.md) lists the changes for callers of the former `nnjava-gguf-metal` module.
 
-```sh
-cd "$DYNAMISGPU"
-mvn -Dmaven.repo.local="$PRIVATE_M2" -Pmetal-native -pl dynamis-gpu-api,dynamis-gpu-metal,dynamis-gpu-primitives -am package -DskipTests
-cd "$NNJAVA/nnjava-gguf-metal"
-python3 scripts/local-runtime.py "$DYNAMISGPU" "$PRIVATE_M2"
-mvn -Dmaven.repo.local="$PRIVATE_M2" package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-cp.txt
+## Coordinates
+
+| Artifact | Coordinate |
+|---|---|
+| Engine | `org.dynamisengine:expresso-inference:0.1.0-SNAPSHOT` |
+| JPMS automatic module | `org.dynamisengine.expresso.inference` |
+| Java package | `org.dynamisengine.nn.inference.llama31metal` (unchanged from NNJava) |
+
+A consumer declares only the engine. Maven resolves the runtime transitively:
+
+| Runtime dependency | Version | Source |
+|---|---|---|
+| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal`, `dynamis-gpu-primitives` | `1.15.0-step21-SNAPSHOT` | Private build of DynamisGPU commit `102dea77`, not yet released; see [docs/runtime.md](docs/runtime.md) |
+| `org.dynamisengine:vectrix-ml`, `vectrix-core` | `4.0.0` | Vectrix GitHub release `v4.0.0` |
+
+```xml
+<dependency>
+  <groupId>org.dynamisengine</groupId>
+  <artifactId>expresso-inference</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+</dependency>
 ```
 
-Use a private Maven repository with the build plugins and Vectrix 4.0.0 available. The helper writes three locally built artifacts under `1.15.0-step18-rope-SNAPSHOT`, preserving the coordinates of released artifacts. After packaging, run the public text example from this directory:
+```java
+try (var model = LlamaModel.open(Path.of(gguf), 4096); var session = model.session()) {
+    var tokenizer = model.tokenizer();
+    int[] reply = session.generate(tokenizer.encode("The largest planet is", true, false), 32, 0.7, 401);
+    System.out.println(tokenizer.decode(reply, false));
+}
+```
+
+Run with `--enable-native-access=ALL-UNNAMED`. The Metal bridge is a native library inside the `dynamis-gpu-metal` JAR and is loaded from the classpath.
+
+## Build
+
+The DynamisGPU runtime must be staged in a Maven repository before the first build. Stage the measured JAR files, which are verified by SHA-256, into any repository URL, then point Maven at it (for example with a `settings.xml` profile):
 
 ```sh
-NNJAVA_CP="target/nnjava-gguf-metal-0.1.0-SNAPSHOT.jar:$(cat target/runtime-cp.txt)"
-java --enable-native-access=ALL-UNNAMED -cp "$NNJAVA_CP" examples/Generate.java "$GGUF" "The largest planet is"
+python3 scripts/stage-runtime.py --jars "$RUNTIME_JARS" --url "file://$STAGING_REPOSITORY"
+mvn -s settings-with-staging.xml clean verify
+```
+
+`scripts/local-runtime.py` instead packages a DynamisGPU checkout that you built at commit `102dea77` (including its native bridge, `-Pmetal-native`) into a private local repository. Vectrix 4.0.0 is installed from its GitHub release bundle, as in `.github/workflows/ci.yml`.
+
+The unit tests run without hardware. On a 40-core M4 Max with the qualified checkpoint, `mvn -Dnnjava.test.gguf=/absolute/path/model.gguf verify` also runs `PackedQuestionsHardwareTest`. The tokenizer parity check is described in [src/test/tokenizer/README.md](src/test/tokenizer/README.md).
+
+After packaging, the public text example runs from this directory:
+
+```sh
+mvn package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-cp.txt
+EXPRESSO_CP="target/expresso-inference-0.1.0-SNAPSHOT.jar:$(cat target/runtime-cp.txt)"
+java --enable-native-access=ALL-UNNAMED -cp "$EXPRESSO_CP" examples/Generate.java "$GGUF" "The largest planet is"
 ```
 
 ## Model and session contract
@@ -48,7 +87,7 @@ For a single-token append, the model batches its 64 checked query and key rotati
 
 The original checkpoint sequence passed all nine frozen native logit checks in both modes. On three independent documents Step 12 selected 45 positions covering close decisions and decode after the reconstructed prefix. Packed and reconstructed NNJava each passed 43 of 45 native checks. Their worst KL divergences were 0.02174 and 0.02296 nats, respectively, against the declared 0.01 bound. Reconstructed and packed outputs passed all 45 pairwise tolerances; one top-token decision differed. The public default remains packed. Both routes retain the model-level limitations shown by these independent checks.
 
-The production artifact contains the model, GPU graph, GGUF reader, range checker and tokenizer. The graph and reader were extracted from the previously verified real-checkpoint harness; profiling, frozen inputs and experimental server code stay outside the jar. This optional module does not alter the existing CPU build or introduce a training dependency. Performance figures are specific to the measured 40-core M4 Max.
+The production artifact contains the model, GPU graph, GGUF reader, range checker and tokenizer. The graph and reader were extracted from the previously verified real-checkpoint harness; profiling, frozen inputs and experimental server code stay outside the jar. The engine has no NNJava or training dependency. Performance figures are specific to the measured 40-core M4 Max.
 
 ## Hardware comparison through the packaged API
 
