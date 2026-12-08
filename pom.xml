@@ -24,8 +24,8 @@
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <!-- DynamisGPU 2.0 runtime; the LLM kernels come from DynamisMLKernels. See docs/runtime.md. -->
-        <dynamisgpu.version>2.0.0-alpha.4</dynamisgpu.version>
-        <dynamismlkernels.version>0.1.0-SNAPSHOT</dynamismlkernels.version>
+        <dynamisgpu.version>2.0.0</dynamisgpu.version>
+        <dynamismlkernels.version>0.1.0</dynamismlkernels.version>
     </properties>
     <dependencies>
         <dependency><groupId>org.dynamisengine</groupId><artifactId>dynamis-gpu-api</artifactId><version>${dynamisgpu.version}</version></dependency>

@@ -16,7 +16,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-      - name: Install the verified runtime bundles and the pinned DynamisMLKernels
+      - name: Install the verified runtime bundles
         run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
       - name: Verify
         run: mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" clean verify
@@ -37,7 +37,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-      - name: Install the verified runtime bundles and the pinned DynamisMLKernels
+      - name: Install the verified runtime bundles
         run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
       - name: Tests including the real-checkpoint hardware test
         run: |
