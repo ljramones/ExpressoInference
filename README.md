@@ -1,1 +1,88 @@
-# ExpressoInference
+# NNJava GGUF Metal inference
+
+This optional Java 25 module runs the Llama 3.1 8B Instruct Q4_K_M GGUF mapping on native M4 Max Metal. A model holds the 32 distinct layers and Q6_K vocabulary head. A session owns an advancing paged FP16 KV cache. The public API returns complete FP32 logits, accepts application-supplied token IDs, and offers a checkpoint tokenizer for text input. No training or test-harness classes are runtime dependencies.
+
+The module is built independently of the current CPU Maven project. It currently uses the local Step 18 GPU runtime under distinct snapshot coordinates. The most recent public DynamisGPU 1.14.1 predates direct FP16 unpack. The Vectrix dependency follows the tested GPU runtime. To prepare the exact private runtime, first build the GPU checkout, including its native bridge:
+
+```sh
+cd "$DYNAMISGPU"
+mvn -Dmaven.repo.local="$PRIVATE_M2" -Pmetal-native -pl dynamis-gpu-api,dynamis-gpu-metal,dynamis-gpu-primitives -am package -DskipTests
+cd "$NNJAVA/nnjava-gguf-metal"
+python3 scripts/local-runtime.py "$DYNAMISGPU" "$PRIVATE_M2"
+mvn -Dmaven.repo.local="$PRIVATE_M2" package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-cp.txt
+```
+
+Use a private Maven repository with the build plugins and Vectrix 4.0.0 available. The helper writes three locally built artifacts under `1.15.0-step18-rope-SNAPSHOT`, preserving the coordinates of released artifacts. After packaging, run the public text example from this directory:
+
+```sh
+NNJAVA_CP="target/nnjava-gguf-metal-0.1.0-SNAPSHOT.jar:$(cat target/runtime-cp.txt)"
+java --enable-native-access=ALL-UNNAMED -cp "$NNJAVA_CP" examples/Generate.java "$GGUF" "The largest planet is"
+```
+
+## Model and session contract
+
+`LlamaModel.open(path, capacity)` selects the packed-weight route. RoPE frequency factors, matrix dimensions, file type, tokenizer family, tensor count and expected quantized matrices are validated before opening Metal. Repacking preserves the original GGML codes and block parameters. The GGUF is memory-mapped and embeddings are dequantized on demand. The file backing the model must remain immutable for the model's lifetime.
+
+On the native M4 Max, a single activation row through the two 14,336 × 4,096 Q4_K feed-forward up/gate matrices uses one dispatch when ordinary quantized routing selects SKINNY. The kernel keeps the FP16 rounding of the intermediate up result. A reproducible TILED selection keeps the separate projections. This single-row route applies with either prefill precision setting. The two independent real-checkpoint trials matched all 128 advancing output hashes and all nine retained full-vocabulary rows. The fresh-JVM reversed-order trial measured 46.05 tok/s with the original two calls and 48.99 tok/s with fusion.
+
+For single-token decode on native Metal with a 40-core M4 Max, the Step 17 GPU runtime can specialize the Q4_K and Q6_K feed-forward down projection. It reads the resident packed 14,336-input × 4,096-output weights, adds the residual and writes FP16. The adapter uses the library’s fixed-dispatch factory for its private layer projections. Each model call submits its encoder once. Other callers can use the ordinary quantized factory for recordings that rebind buffers or change parameters. The model API and checkpoint layout stay compatible. The Step 16 experiment on this checkpoint measured 49.65 tok/s for stock and 51.90 tok/s with both down kernels at an occupied 4K context. All 129 checked logit hashes matched. The Q and attention output projections use their ordinary routing.
+
+`open(path, capacity, PrefillPrecision.ALLOW_FP16_AT_512)` permits weight reconstruction to FP16 only for 512-row groups, finite-half-range-qualified layer matrices and the model’s reusable scratch. It can change rounding compared with the packed path. The vocabulary projection stays packed. If the 112 MiB scratch cannot be allocated, the model falls back to packed projection. `reconstructionWeightCount()` reports how many weights can use the mode. Inputs, KV values and projection outputs inside the layers are FP16 in both modes.
+
+Use `model.session()` to begin an empty sequence when the resident model has no live sessions. For multiple streams on the same weights, the owner can explicitly use `openSession(precision)` or fork a committed prefix. The Java thread that opens the model owns GPU access and closure. It runs session operations sequentially on the shared scratch. Separate model instances have independent page budgets. Closing a session releases its KV pages. Closing the model invalidates all its sessions, and the owner can retry closure after a device-drain timeout.
+
+Invalid IDs, context capacity overflow and invalid output offsets are rejected before recording GPU work. For a staged batch, KV-pool exhaustion or a reported kernel-data error discards its tentative writes and leaves the committed sessions available. For an ordinary unstaged append, these recoverable errors close the affected session if other sessions are live. A failed unstaged append on the only live session retains the original whole-model cleanup behavior. Unexpected recording, submission and readback failures, including device failure, close the resident model.
+
+- `session.prefill(ids)` appends input IDs and returns logits for the final input.
+- `session.decode(id)` advances one token and returns all 128,256 logits.
+- `session.append(ids, offsets...)` selects the zero-based rows of this input for which to return logits. Rows are increasing and an empty selection updates only the KV cache.
+- `session.truncate(depth)` drops a suffix while retaining earlier KV pages.
+- `session.generate(promptIds, maxNewTokens, temperature, seed, extraStops...)` samples on the host from complete FP32 logits. Temperature zero selects greedy decoding. The three native EOG IDs (end-of-text 128001, end-of-message 128008 and end-of-turn 128009) and explicit stop IDs end generation. The returned continuation and session position include the stop. The full requested prompt and token budget must fit the capacity.
+- `LlamaModel.Sampler` maintains deterministic sampling state for token-by-token application loops, including continuation from already computed prefix logits.
+- `model.tokenizer()` lazily loads checkpoint vocabulary and merges. Supply a caller-selected chat template if the application needs one.
+- `model.loadTimes()` reports GGUF open and validation, matrix repacking, range checks, buffer upload including its wait, and total ready time. Some initialization, including pipeline compilation, is lazy; time the first token separately.
+
+For a single-token append, the model batches its 64 checked query and key rotations in one submission. Each rotation writes an independent aligned error report. Completion surfaces the first failing operation in encoding order.
+
+## Numerical evidence and limits
+
+The original checkpoint sequence passed all nine frozen native logit checks in both modes. On three independent documents Step 12 selected 45 positions covering close decisions and decode after the reconstructed prefix. Packed and reconstructed NNJava each passed 43 of 45 native checks. Their worst KL divergences were 0.02174 and 0.02296 nats, respectively, against the declared 0.01 bound. Reconstructed and packed outputs passed all 45 pairwise tolerances; one top-token decision differed. The public default remains packed. Both routes retain the model-level limitations shown by these independent checks.
+
+The production artifact contains the model, GPU graph, GGUF reader, range checker and tokenizer. The graph and reader were extracted from the previously verified real-checkpoint harness; profiling, frozen inputs and experimental server code stay outside the jar. This optional module does not alter the existing CPU build or introduce a training dependency. Performance figures are specific to the measured 40-core M4 Max.
+
+## Hardware comparison through the packaged API
+
+`examples/CheckpointRun.java` is an ordinary consumer of the installed public API. `scripts/checkpoint.py` compiles that consumer against the packaged JAR, checks the model SHA-256, and runs it under the inherited hardware benchmark lock. It records load and first-token timings, warm-file prompt ingestion, 128 advancing outputs, and greedy/seeded generation with EOS and stop checks. It verifies all frozen reference checks before timing, repeats sampling on the same seed, and checks that a foreign thread cannot acquire an idle session or advance or close the owner’s active model or session. It checks close, reuse and prefix truncation. The timed trajectories retain the same occupied 4K or 32K position between runs.
+
+```sh
+python3 "$DYNAMISGPU/scripts/with-benchmark-lock.py" -- python3 scripts/checkpoint.py \
+  --model "$GGUF" --tokens "$TOKEN_CSV" --depth 4096 --precision direct \
+  --reference "$NATIVE_LOGITS" --runner-reference "$MATCHED_NNJAVA_LOGITS" \
+  --cycles 4 --seconds 0 --out "$NEW_RESULT_DIRECTORY"
+```
+
+Choose a matching 4,224- or 32,896-row token CSV. Oracle captures use the naming scheme `logits-{position}.f32` with little-endian FP32 values. The native check covers prefix end and decode offsets 0, 63, 64 and 127, plus the four early 4K positions when those reference vectors exist. An optional same-precision NNJava capture must match bit for bit. A positive `--seconds` extends the teacher-forced cycles. `--generation-cycles` and `--generation-seconds` independently set the autoregressive interval. Each trajectory starts from the retained 4K/32K prefix and its last computed logits, uses temperature 0.7 with a recorded seed, and stops at 128 tokens or a native EOG. Every token is selected from the previous model output, fed back into the model and followed by a complete host logit copy. The rate uses actual tokens divided by generation-loop wall time, excluding prefix setup, truncation and CSV writes. The first selection time measures sampling from resident prefix logits; the first complete step also includes the decode of that sampled token. Per-cycle and per-token CSVs expose variation. `model.loadTimes()`, first-call measurement and prefix timing cover startup and time to the first prompt-conditioned logits separately. Machine state and context depth affect throughput.
+
+### Opt-in private questions on a resident Metal model
+
+The model owner can fork a committed prefix, stage private questions together, and deliver each request's full FP32 logits as soon as its own final token finishes. The existing exclusive `session()` and ordinary `prefill`, `append`, and `decode` remain available. `openSession(precision)` starts an independent sequence. `Session.fork(precision)` shares its parent's committed pages. A fork retains the parent's existing KV values and the precision decisions used to produce them. Its selected policy applies to new tokens. For packed weights throughout a sequence, ingest the prefix with `PACKED` and keep that policy on descendants. A caller that will allow reconstruction must enable it when opening the model.
+
+```java
+try (var model = LlamaModel.open(path, capacity);
+     var prefix = model.session()) {
+    prefix.append(documentIds);
+    var packed = LlamaModel.PrefillPrecision.PACKED;
+    try (var alice = prefix.fork(packed); var bob = prefix.fork(packed);
+         var a = alice.question(aliceQuestionIds); var b = bob.question(bobQuestionIds)) {
+        model.ingestQuestions(List.of(a, b));
+        deliverToAlice(a.finish());
+        deliverToBob(b.finish());
+    }
+}
+```
+
+A question owns a tentative copy-on-write sequence until `finish()` commits successfully. Closing the question cancels it and keeps that session's committed prefix available for retry. Closing the session cancels any pending question. As with other model operations, run these actions on the device owner thread. Caller-created tasks can send requests and cancellations to that thread. The caller chooses arrival grouping, the waiting deadline, and delivery order. When a staged batch runs out of KV pages, its pending handles are cancelled and the committed sessions can retry. An ordinary unstaged append that fails after reserving rows invalidates its affected stream. A device failure closes the resident model. All active sequences share the configured page pool. Account for private suffix pages and copies of a partly filled final prefix page when choosing capacity.
+
+Short private prompts can share one checked GPU submission. Each branch carries separate positions, a causal attention context, and its KV writes. Each caller then finishes its last token independently. Groups larger than the 512-row workspace are processed in successive submissions. A single-token question goes directly to its final decode. Individual prompts of at least 512 tokens take the ordinary chunked prefill path so every complete 512-row chunk keeps that caller's precision decision. Combining individually short inputs never authorizes FP16 weight reconstruction. Different packed row counts can select different ordinary quantized GEMM reductions. Use individual session prefill when a test requires its exact original bit pattern. The qualification gate compares complete FP32 vocabulary logits to each caller’s ordinary session. Both vectors must be finite, maximum absolute difference at most 1, RMS difference at most 0.15, KL divergence at most 0.01 nats, and each highest-scoring token within the other vector’s top five. These are acceptance thresholds on the checked real-checkpoint fixtures. The projection kernels retain their existing per-operation contracts.
+
+With the matching runtime and a qualified local M4 Max checkpoint, `mvn -Dnnjava.test.gguf=/absolute/path/model.gguf -Dtest=PackedQuestionsHardwareTest test` exercises the hardware path.
