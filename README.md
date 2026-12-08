@@ -16,8 +16,9 @@ A consumer declares only the engine. Maven resolves the runtime transitively:
 
 | Runtime dependency | Version | Source |
 |---|---|---|
-| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal`, `dynamis-gpu-primitives` | `1.17.1` | DynamisGPU GitHub release `v1.17.1`; qualification in [docs/runtime.md](docs/runtime.md) |
-| `org.dynamisengine:vectrix-ml`, `vectrix-core` | `4.1.0` | Vectrix GitHub release `v4.1.0` |
+| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | `0.1.0-SNAPSHOT` | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) (LLM kernels shared with NNJava); built from a pinned commit until released |
+| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | `2.0.0-alpha.4` | DynamisGPU GitHub release `v2.0.0-alpha.4`; qualification in [docs/runtime.md](docs/runtime.md) |
+| `org.dynamisengine:vectrix-core` | `5.0.0-alpha.2` | Vectrix GitHub release `v5.0.0-alpha.2` |
 
 ```xml
 <dependency>
@@ -39,13 +40,10 @@ Run with `--enable-native-access=ALL-UNNAMED`. The Metal bridge is a native libr
 
 ## Build
 
-DynamisGPU and Vectrix are published as GitHub release bundles in Maven repository layout. `MAVEN_REPOSITORY=~/.m2/repository .github/scripts/install-bundles.sh` downloads both, verifies their SHA-256 and installs them, as CI does. Manually:
+DynamisGPU, Vectrix and the shared `dynamis-parent` POM are published as GitHub release bundles in Maven repository layout. DynamisMLKernels has no release yet. The install script downloads the bundles, verifies their SHA-256, builds DynamisMLKernels at a pinned commit and installs everything, as CI does:
 
 ```sh
-curl -fsSLO https://github.com/ljramones/DynamicGPU/releases/download/v1.17.1/dynamisgpu-1.17.1-maven.zip
-curl -fsSLO https://github.com/ljramones/vectrix/releases/download/v4.1.0/vectrix-4.1.0-maven.zip
-unzip -q dynamisgpu-1.17.1-maven.zip && sh dynamisgpu-1.17.1/install.sh
-unzip -q vectrix-4.1.0-maven.zip && sh vectrix-4.1.0/install.sh
+MAVEN_REPOSITORY=~/.m2/repository .github/scripts/install-bundles.sh
 mvn clean verify
 ```
 
