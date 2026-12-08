@@ -15,6 +15,7 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 from subprocess import run
+from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 
 PINNED = {
@@ -30,16 +31,21 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument('--jars', type=Path, required=True)
 parser.add_argument('--url', required=True, help='Maven repository URL, for example file:///tmp/staging')
 parser.add_argument('--repository-id', default='expresso-staging')
+parser.add_argument('--local-repository', type=Path,
+                    help='Maven local repository for the deploy run (default: a temporary one, so ~/.m2 is untouched)')
 args = parser.parse_args()
 
 pom = Path(__file__).resolve().parents[1] / 'pom.xml'
 version = ET.parse(pom).findtext('{*}properties/{*}dynamisgpu.version')
+scratch = TemporaryDirectory()
+local = args.local_repository or Path(scratch.name)
 for artifact, (name, digest) in PINNED.items():
     jar = args.jars / name
     actual = sha256(jar.read_bytes()).hexdigest()
     if actual != digest:
         raise SystemExit(f'{jar}: SHA-256 {actual} differs from the pinned {digest}')
-    run(['mvn', '-B', '-q', '-f', str(pom), 'org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file',
+    run(['mvn', '-B', '-q', '-f', str(pom), f'-Dmaven.repo.local={local}',
+         'org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file',
          '-DgroupId=org.dynamisengine', f'-DartifactId={artifact}', f'-Dversion={version}', '-Dpackaging=jar',
          '-DgeneratePom=true', f'-Dfile={jar}', f'-Durl={args.url}', f'-DrepositoryId={args.repository_id}'],
         check=True)
