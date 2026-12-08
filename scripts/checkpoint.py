@@ -72,7 +72,7 @@ def main():
     a=p.parse_args()
     os.fstat(int(os.environ['DYNAMISGPU_BENCHMARK_LOCK_FD']))
     cpfile=MODULE/'target/runtime-cp.txt'
-    jars=list((MODULE/'target').glob('nnjava-gguf-metal-*.jar'))
+    jars=list((MODULE/'target').glob('expresso-inference-*.jar'))
     if len(jars)!=1 or not cpfile.is_file(): raise ValueError('Build public module and generate target/runtime-cp.txt')
     a.out.mkdir(parents=True,exist_ok=False)
     cls=a.out/'example-classes'
