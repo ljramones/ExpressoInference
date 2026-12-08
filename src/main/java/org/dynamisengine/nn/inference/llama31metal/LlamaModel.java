@@ -11,8 +11,9 @@ import java.util.Objects;
 import java.util.SplittableRandom;
 import org.dynamisengine.gpu.api.compute.ComputeException;
 import org.dynamisengine.gpu.api.compute.GpuDevice;
-import org.dynamisengine.gpu.metal.MetalProvider;
-import org.dynamisengine.gpu.primitives.PagedKvCache;
+import org.dynamisengine.gpu.api.compute.Backend;
+import org.dynamisengine.gpu.api.compute.GpuProvider;
+import org.dynamisengine.nn.gpu.primitives.PagedKvCache;
 
 /**
  * Resident Llama 3.1 8B Q4_K_M weights for native Metal. Sessions share immutable weights and reuse the device scratch on one owner thread. The thread that opens the model owns inference and closure.
@@ -48,7 +49,8 @@ public final class LlamaModel implements AutoCloseable {
         try {
             validate(file, capacity);
             long openNs = System.nanoTime() - start;
-            var adapter = new MetalProvider().adapters().stream().filter(a -> a.name().equals("Apple M4 Max"))
+            var adapter = GpuProvider.installed().stream().filter(provider -> provider.backend() == Backend.METAL)
+                    .flatMap(provider -> provider.adapters().stream()).filter(a -> a.name().equals("Apple M4 Max"))
                     .findFirst().orElseThrow(() -> new UnsupportedOperationException("This adapter requires native Apple M4 Max Metal"));
             device = adapter.open();
             boolean allow = precision == PrefillPrecision.ALLOW_FP16_AT_512;

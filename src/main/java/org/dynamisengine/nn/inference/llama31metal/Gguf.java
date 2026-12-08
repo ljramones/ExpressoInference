@@ -14,7 +14,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-import org.dynamisengine.gpu.primitives.GgufBlocks;
+import org.dynamisengine.nn.gpu.primitives.GgufBlocks;
 
 /** Read-only GGUF v3 reader for the FP32 vectors and GGML matrices on the supported Llama 3.1 checkpoint. */
 final class Gguf implements AutoCloseable {

@@ -8,8 +8,9 @@ import java.util.EnumSet;
 import java.util.List;
 import org.dynamisengine.gpu.api.compute.*;
 import org.dynamisengine.gpu.api.compute.kit.StridedView;
-import org.dynamisengine.gpu.primitives.*;
-import org.dynamisengine.gpu.primitives.GemmF16.Epilogue;
+import org.dynamisengine.gpu.kernels.Cast;
+import org.dynamisengine.nn.gpu.primitives.*;
+import org.dynamisengine.nn.gpu.primitives.GemmF16.Epilogue;
 
 /** A synchronous, checked Llama 3.1 8B GGUF inference session for the public single-sequence Metal adapter. */
 final class MetalGraph implements AutoCloseable {
@@ -36,6 +37,7 @@ final class MetalGraph implements AutoCloseable {
     private final boolean allowReconstruction;
     private int eligibleProjections;
     private boolean directPrefill;
+    private boolean fusedUpGateAvailable = true;
     private GpuBuffer directScratch;
     private Quantize unpack;
     private GemmF16 dense;
@@ -197,9 +199,7 @@ final class MetalGraph implements AutoCloseable {
         project(e,tokenOutput,b.o,mid,m,Epilogue.NONE.withResidual(),null,in,reconstruct);
         norms.encode(e,Norms.Kind.RMS,mid,null,null,b.n2,null,norm,Norms.Shape.of(m,D,epsilon));
         // GGUF validation fixes both weights to the same Q4_K dimensions. Respect a caller's reproducible TILED policy.
-        if (m == 1 && quant.algorithm(FFN_DECODE, b.up.shape) == QuantizedGemm.Algorithm.SKINNY) {
-            quant.encodeFusedQ4kUpGate(e, norm, b.up.shape, b.up.data, b.gate.shape, b.gate.data, gate);
-        } else {
+        if (m != 1 || !tryFusedUpGate(e, b)) {
             project(e,norm,b.up,up,m,Epilogue.NONE,null,null,reconstruct);
             project(e,norm,b.gate,gate,m,Epilogue.NONE.withActivation(Epilogue.Activation.SILU).withGate(),up,null,reconstruct);
         }
@@ -226,6 +226,19 @@ final class MetalGraph implements AutoCloseable {
     }
 
     record Input(PagedKvCache.Sequence sequence, int[] ids, int offset, int count) {}
+
+    /** The fused single-row Q4_K up/gate route where the device supports it; separate projections otherwise. */
+    private boolean tryFusedUpGate(GpuCommandEncoder encoder, Layer layer) {
+        if (!fusedUpGateAvailable || quant.algorithm(FFN_DECODE, layer.up.shape) != QuantizedGemm.Algorithm.SKINNY) return false;
+        try {
+            quant.encodeFusedQ4kUpGate(encoder, norm, layer.up.shape, layer.up.data, layer.gate.shape, layer.gate.data, gate);
+            return true;
+        } catch (ComputeException failure) {
+            if (failure.code() != ComputeException.Code.UNSUPPORTED) throw failure;
+            fusedUpGateAvailable = false;
+            return false;
+        }
+    }
 
     /** Validated input and output rows are relative to this caller's array and this batch respectively. */
     float[][] append(PagedKvCache.Sequence seq, int[] ids, int offset, int count, int[] outputs, boolean reconstruct) {
