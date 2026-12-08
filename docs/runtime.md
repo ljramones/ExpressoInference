@@ -1,15 +1,40 @@
 # Runtime dependency
 
-The engine runs on public releases:
-
 | Artifact | Version | Source |
 |---|---|---|
-| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal`, `dynamis-gpu-primitives` | 1.17.1 | DynamisGPU GitHub release `v1.17.1` (bundle SHA-256 `4f1287a4d00b539f…`) |
-| `org.dynamisengine:vectrix-core`, `vectrix-ml` | 4.1.0 | Vectrix GitHub release `v4.1.0` (bundle SHA-256 `ec7321e0e8c98859…`) |
+| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | 0.1.0-SNAPSHOT | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) at commit `cf25b469` (built by `.github/scripts/install-bundles.sh` until released) |
+| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | 2.0.0-alpha.4 | DynamisGPU GitHub release `v2.0.0-alpha.4` (bundle SHA-256 `15b4fbac0cb32e8b…`) |
+| `org.dynamisengine:vectrix-core` | 5.0.0-alpha.2 | Vectrix GitHub release `v5.0.0-alpha.2` (bundle SHA-256 `70b2fe2cc1d1b4d8…`) |
 
-All GPU kernels, shaders and the native Metal bridge belong to DynamisGPU. ExpressoInference owns the model graph, GGUF reader, tokenizer, session and sampling orchestration. DynamisGPU 2.0 moves the LLM kernels out of DynamisGPU, so this engine stays on the 1.x line until that ownership is settled.
+ExpressoInference owns the model graph, GGUF reader, tokenizer, session and sampling orchestration. DynamisMLKernels owns the LLM kernels and shaders (quantized GEMM, paged FP16 attention and KV cache, RoPE, norms, sampling); NNJava uses the same kernels and neither product depends on the other. DynamisGPU owns device access, general kernels and the native Metal bridge. The DynamisGPU and Vectrix pins move to their final 2.0.0 and 5.0.0 releases when those are published.
 
-## Qualification history
+## DynamisGPU 2.0 qualification
+
+DynamisGPU 2.0 moved the LLM kernels out of DynamisGPU (first into NNJava, then into DynamisMLKernels, unchanged). The engine port needed import changes and two API updates: Metal adapter selection through `GpuProvider.installed()`, and a fallback to separate up and gate projections when the fused Q4_K kernel reports `UNSUPPORTED`. It was qualified against the 1.17.1 runtime on 2026-12-08:
+
+| Check | Result on DynamisGPU 2.0.0-alpha.4 |
+|---|---|
+| Unit tests, `PackedQuestionsHardwareTest` with the real checkpoint, tokenizer parity | Pass (2,660 encode and 5,320 decode comparisons) |
+| Warmed 512-token prefill logits | One hash across all runs of both runtimes |
+| 4K logits at nine positions | 63/63 retained vectors byte-identical to 1.17.1; all llama.cpp gates pass |
+| 32K logits at five positions | 35/35 byte-identical to 1.17.1; all llama.cpp gates pass |
+
+Paired timing (campaign 4): same machine and protocol as below, four ABBA pairs per workload. Positive means DynamisGPU 2.0 is faster.
+
+| Workload | 1.17.1 (median) | 2.0 (median) | Change | 2.0 wins |
+|---|---:|---:|---:|---:|
+| 512-token prefill, tok/s | 748.5 | 753.0 | +0.60% | 4/4 |
+| 4K decode, tok/s | 61.24 | 61.22 | −0.03% | 3/4 |
+| 32K decode, tok/s | 32.88 | 31.91 | −2.96% | 0/4 |
+| 32K prefix setup, tok/s | 345.9 | 334.8 | −3.20% | 0/4 |
+
+The 32K decode cost is outside 1.17.1's run-to-run range and consistent across pairs. It traces to NNJava `801165c` (2026-12-06), which regenerated the decode attention shaders and replaced a split cap with an online chunk loop; the kernels carry that change into DynamisMLKernels. It is not fixed yet. The move from NNJava's kernel modules to DynamisMLKernels changed no class or shader: all 410 GPU and 26 CPU JAR entries are byte-identical apart from Maven metadata, so these results carry over to the DynamisMLKernels build.
+
+## DynamisGPU 1.17.1 (previous runtime)
+
+Before the 2.0 port the engine ran on public DynamisGPU `1.17.1` (`dynamis-gpu-api`, `dynamis-gpu-metal`, `dynamis-gpu-primitives`; bundle SHA-256 `4f1287a4d00b539f…`) and Vectrix `4.1.0` (`ec7321e0e8c98859…`), with all GPU kernels in DynamisGPU.
+
+### Qualification history
 
 The engine's published performance and accuracy evidence (Steps 10–24) was measured on a private DynamisGPU build. Its classes, shaders and native library are byte-identical to DynamisGPU commit `102dea77`, which is part of releases 1.15.0 through 1.17.1.
 

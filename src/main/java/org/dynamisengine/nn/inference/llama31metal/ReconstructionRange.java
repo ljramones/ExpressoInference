@@ -1,6 +1,6 @@
 package org.dynamisengine.nn.inference.llama31metal;
 
-import org.dynamisengine.gpu.primitives.QuantizedMatrix;
+import org.dynamisengine.nn.gpu.primitives.QuantizedMatrix;
 
 /** Conservative per-block bound on the magnitudes of a packed Q4_K or Q6_K matrix. */
 final class ReconstructionRange {

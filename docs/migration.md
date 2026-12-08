@@ -10,7 +10,7 @@ The Llama 3.1 GGUF Metal engine left the NNJava repository. Its classes and publ
 | Automatic module name | `org.dynamisengine.nn.gguf.metal` | `org.dynamisengine.expresso.inference` |
 | Java package and imports | `org.dynamisengine.nn.inference.llama31metal` | unchanged |
 | Entry points | `LlamaModel.open(...)`, `Session`, `Sampler`, `LlamaTokenizer` | unchanged |
-| Runtime | DynamisGPU `1.15.0-step18-rope-SNAPSHOT` (private; timed runs substituted the Step 17 metal and Step 21 primitives JARs), Vectrix 4.0.0 | Public DynamisGPU `1.17.1` and Vectrix `4.1.0` releases |
+| Runtime | DynamisGPU `1.15.0-step18-rope-SNAPSHOT` (private; timed runs substituted the Step 17 metal and Step 21 primitives JARs), Vectrix 4.0.0 | Public DynamisGPU `1.17.1` and Vectrix `4.1.0` releases; then DynamisGPU `2.0.0-alpha.4`, Vectrix `5.0.0-alpha.2` and DynamisMLKernels (see [runtime.md](runtime.md)) |
 | Test checkpoint property | `-Dnnjava.test.gguf=...` | unchanged |
 | Benchmark launcher | `nnjava-gguf-metal/scripts/checkpoint.py` | `scripts/checkpoint.py` (now looks for `expresso-inference-*.jar`) |
 

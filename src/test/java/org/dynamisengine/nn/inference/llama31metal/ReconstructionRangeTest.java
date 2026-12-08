@@ -1,6 +1,6 @@
 package org.dynamisengine.nn.inference.llama31metal;
 
-import org.dynamisengine.gpu.primitives.QuantizedMatrix;
+import org.dynamisengine.nn.gpu.primitives.QuantizedMatrix;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
