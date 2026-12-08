@@ -1,11 +1,18 @@
-name: Portable verification
-on: [ push, pull_request ]
+name: CI
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
+env:
+  DYNAMISGPU_VERSION: 1.17.1
+  VECTRIX_VERSION: 4.1.0
+
 jobs:
   verify:
-    # Compiles against the pinned DynamisGPU commit and runs the hardware-independent tests.
-    # Metal execution and the real-checkpoint tests need a 40-core M4 Max; see README.md.
+    # Compile and run the hardware-independent tests against the published runtime releases.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -13,22 +20,68 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-      - uses: actions/checkout@v4
-        with:
-          repository: ljramones/DynamicGPU
-          ref: 102dea77528b16c2d7e69235a6b7fa4507eeec62
-          path: .ci-deps/dynamisgpu
-      - name: Install the Vectrix 4.0.0 release into a private repository
+      - name: Install the DynamisGPU and Vectrix release bundles
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/vectrix.zip" \
-            https://github.com/ljramones/vectrix/releases/download/v4.0.0/vectrix-4.0.0-maven.zip
-          unzip -q "$RUNNER_TEMP/vectrix.zip" -d "$RUNNER_TEMP"
           mkdir -p "$RUNNER_TEMP/m2"
-          cp -R "$RUNNER_TEMP/vectrix-4.0.0/repository/." "$RUNNER_TEMP/m2/"
-      - name: Build and stage the pinned DynamisGPU commit (portable, without the Metal bridge)
-        run: |
-          mvn -B -f .ci-deps/dynamisgpu/pom.xml -Dmaven.repo.local="$RUNNER_TEMP/m2" \
-            -pl dynamis-gpu-api,dynamis-gpu-metal,dynamis-gpu-primitives -am package -DskipTests
-          python3 scripts/local-runtime.py --allow-missing-native .ci-deps/dynamisgpu "$RUNNER_TEMP/m2"
+          curl -fsSL -o "$RUNNER_TEMP/dgpu.zip" \
+            "https://github.com/ljramones/DynamicGPU/releases/download/v$DYNAMISGPU_VERSION/dynamisgpu-$DYNAMISGPU_VERSION-maven.zip"
+          curl -fsSL -o "$RUNNER_TEMP/vectrix.zip" \
+            "https://github.com/ljramones/vectrix/releases/download/v$VECTRIX_VERSION/vectrix-$VECTRIX_VERSION-maven.zip"
+          unzip -q "$RUNNER_TEMP/dgpu.zip" -d "$RUNNER_TEMP"
+          unzip -q "$RUNNER_TEMP/vectrix.zip" -d "$RUNNER_TEMP"
+          cp -R "$RUNNER_TEMP/dynamisgpu-$DYNAMISGPU_VERSION/repository/." "$RUNNER_TEMP/m2/"
+          cp -R "$RUNNER_TEMP/vectrix-$VECTRIX_VERSION/repository/." "$RUNNER_TEMP/m2/"
       - name: Verify
         run: mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" clean verify
+
+  metal:
+    # Real-checkpoint checks on the 40-core M4 Max runner. Never runs code from forks on the self-hosted machine.
+    # Repository variables: EXPRESSO_GGUF (Llama 3.1 8B Instruct Q4_K_M, SHA-256 667b0c19...) and EXPRESSO_FIXTURES
+    # (directory with 4k/ llama.cpp reference logits and tokens, 4k-engine/ frozen engine capture, tokenizer-oracle/).
+    needs: verify
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [ self-hosted, macOS, ARM64, metal ]
+    env:
+      GGUF: ${{ vars.EXPRESSO_GGUF }}
+      FIXTURES: ${{ vars.EXPRESSO_FIXTURES }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install the DynamisGPU and Vectrix release bundles
+        run: |
+          mkdir -p "$RUNNER_TEMP/m2"
+          curl -fsSL -o "$RUNNER_TEMP/dgpu.zip" \
+            "https://github.com/ljramones/DynamicGPU/releases/download/v$DYNAMISGPU_VERSION/dynamisgpu-$DYNAMISGPU_VERSION-maven.zip"
+          curl -fsSL -o "$RUNNER_TEMP/vectrix.zip" \
+            "https://github.com/ljramones/vectrix/releases/download/v$VECTRIX_VERSION/vectrix-$VECTRIX_VERSION-maven.zip"
+          unzip -q -o "$RUNNER_TEMP/dgpu.zip" -d "$RUNNER_TEMP"
+          unzip -q -o "$RUNNER_TEMP/vectrix.zip" -d "$RUNNER_TEMP"
+          cp -R "$RUNNER_TEMP/dynamisgpu-$DYNAMISGPU_VERSION/repository/." "$RUNNER_TEMP/m2/"
+          cp -R "$RUNNER_TEMP/vectrix-$VECTRIX_VERSION/repository/." "$RUNNER_TEMP/m2/"
+      - name: Tests including the real-checkpoint hardware test
+        run: |
+          python3 scripts/with-benchmark-lock.py -- mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" \
+            -Dnnjava.test.gguf="$GGUF" clean verify \
+            org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath \
+            -DincludeScope=runtime -Dmdep.outputFile=target/runtime-cp.txt
+      - name: Tokenizer parity against the frozen llama.cpp oracle
+        run: |
+          java -cp "target/classes:target/test-classes:$(cat target/runtime-cp.txt)" \
+            org.dynamisengine.nn.inference.llama31metal.TokenizerParity "$GGUF" "$FIXTURES/tokenizer-oracle"
+      - name: 4K logit gates and byte equality with the qualified engine capture
+        run: |
+          python3 scripts/with-benchmark-lock.py -- python3 scripts/checkpoint.py --model "$GGUF" \
+            --tokens "$FIXTURES/4k/tokens.csv" --depth 4096 --precision direct --reference "$FIXTURES/4k" \
+            --runner-reference "$FIXTURES/4k-engine" --out "$RUNNER_TEMP/ctx4k" --cycles 1 --generation-cycles 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal-evidence
+          path: |
+            ${{ runner.temp }}/ctx4k/*.json
+            ${{ runner.temp }}/ctx4k/*.csv
+            ${{ runner.temp }}/ctx4k/process.log
+            target/surefire-reports/

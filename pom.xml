@@ -23,9 +23,9 @@
     <properties>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <!-- Private DynamisGPU build of commit 102dea77 (the runtime measured in Steps 21-24); see docs/runtime.md. -->
-        <dynamisgpu.version>1.15.0-step21-SNAPSHOT</dynamisgpu.version>
-        <vectrix.version>4.0.0</vectrix.version>
+        <!-- Public DynamisGPU and Vectrix releases (GitHub release bundles); see docs/runtime.md for qualification. -->
+        <dynamisgpu.version>1.17.1</dynamisgpu.version>
+        <vectrix.version>4.1.0</vectrix.version>
     </properties>
     <dependencies>
         <dependency><groupId>org.dynamisengine</groupId><artifactId>dynamis-gpu-api</artifactId><version>${dynamisgpu.version}</version></dependency>

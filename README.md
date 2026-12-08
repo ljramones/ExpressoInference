@@ -16,8 +16,8 @@ A consumer declares only the engine. Maven resolves the runtime transitively:
 
 | Runtime dependency | Version | Source |
 |---|---|---|
-| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal`, `dynamis-gpu-primitives` | `1.15.0-step21-SNAPSHOT` | Private build of DynamisGPU commit `102dea77`, not yet released; see [docs/runtime.md](docs/runtime.md) |
-| `org.dynamisengine:vectrix-ml`, `vectrix-core` | `4.0.0` | Vectrix GitHub release `v4.0.0` |
+| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal`, `dynamis-gpu-primitives` | `1.17.1` | DynamisGPU GitHub release `v1.17.1`; qualification in [docs/runtime.md](docs/runtime.md) |
+| `org.dynamisengine:vectrix-ml`, `vectrix-core` | `4.1.0` | Vectrix GitHub release `v4.1.0` |
 
 ```xml
 <dependency>
@@ -39,14 +39,15 @@ Run with `--enable-native-access=ALL-UNNAMED`. The Metal bridge is a native libr
 
 ## Build
 
-The DynamisGPU runtime must be staged in a Maven repository before the first build. Stage the measured JAR files, which are verified by SHA-256, into any repository URL, then point Maven at it (for example with a `settings.xml` profile):
+DynamisGPU and Vectrix are published as GitHub release bundles in Maven repository layout. Install them into your local repository once, as CI does, then build:
 
 ```sh
-python3 scripts/stage-runtime.py --jars "$RUNTIME_JARS" --url "file://$STAGING_REPOSITORY"
-mvn -s settings-with-staging.xml clean verify
+curl -fsSLO https://github.com/ljramones/DynamicGPU/releases/download/v1.17.1/dynamisgpu-1.17.1-maven.zip
+curl -fsSLO https://github.com/ljramones/vectrix/releases/download/v4.1.0/vectrix-4.1.0-maven.zip
+unzip -q dynamisgpu-1.17.1-maven.zip && sh dynamisgpu-1.17.1/install.sh
+unzip -q vectrix-4.1.0-maven.zip && sh vectrix-4.1.0/install.sh
+mvn clean verify
 ```
-
-`scripts/local-runtime.py` instead packages a DynamisGPU checkout that you built at commit `102dea77` (including its native bridge, `-Pmetal-native`) into a private local repository. Vectrix 4.0.0 is installed from its GitHub release bundle, as in `.github/workflows/ci.yml`.
 
 The unit tests run without hardware. On a 40-core M4 Max with the qualified checkpoint, `mvn -Dnnjava.test.gguf=/absolute/path/model.gguf verify` also runs `PackedQuestionsHardwareTest`. The tokenizer parity check is described in [src/test/tokenizer/README.md](src/test/tokenizer/README.md).
 
@@ -94,7 +95,7 @@ The production artifact contains the model, GPU graph, GGUF reader, range checke
 `examples/CheckpointRun.java` is an ordinary consumer of the installed public API. `scripts/checkpoint.py` compiles that consumer against the packaged JAR, checks the model SHA-256, and runs it under the inherited hardware benchmark lock. It records load and first-token timings, warm-file prompt ingestion, 128 advancing outputs, and greedy/seeded generation with EOS and stop checks. It verifies all frozen reference checks before timing, repeats sampling on the same seed, and checks that a foreign thread cannot acquire an idle session or advance or close the owner’s active model or session. It checks close, reuse and prefix truncation. The timed trajectories retain the same occupied 4K or 32K position between runs.
 
 ```sh
-python3 "$DYNAMISGPU/scripts/with-benchmark-lock.py" -- python3 scripts/checkpoint.py \
+python3 scripts/with-benchmark-lock.py -- python3 scripts/checkpoint.py \
   --model "$GGUF" --tokens "$TOKEN_CSV" --depth 4096 --precision direct \
   --reference "$NATIVE_LOGITS" --runner-reference "$MATCHED_NNJAVA_LOGITS" \
   --cycles 4 --seconds 0 --out "$NEW_RESULT_DIRECTORY"
