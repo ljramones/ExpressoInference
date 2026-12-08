@@ -6,10 +6,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-env:
-  DYNAMISGPU_VERSION: 1.17.1
-  VECTRIX_VERSION: 4.1.0
-
 jobs:
   verify:
     # Compile and run the hardware-independent tests against the published runtime releases.
@@ -20,17 +16,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-      - name: Install the DynamisGPU and Vectrix release bundles
-        run: |
-          mkdir -p "$RUNNER_TEMP/m2"
-          curl -fsSL -o "$RUNNER_TEMP/dgpu.zip" \
-            "https://github.com/ljramones/DynamicGPU/releases/download/v$DYNAMISGPU_VERSION/dynamisgpu-$DYNAMISGPU_VERSION-maven.zip"
-          curl -fsSL -o "$RUNNER_TEMP/vectrix.zip" \
-            "https://github.com/ljramones/vectrix/releases/download/v$VECTRIX_VERSION/vectrix-$VECTRIX_VERSION-maven.zip"
-          unzip -q "$RUNNER_TEMP/dgpu.zip" -d "$RUNNER_TEMP"
-          unzip -q "$RUNNER_TEMP/vectrix.zip" -d "$RUNNER_TEMP"
-          cp -R "$RUNNER_TEMP/dynamisgpu-$DYNAMISGPU_VERSION/repository/." "$RUNNER_TEMP/m2/"
-          cp -R "$RUNNER_TEMP/vectrix-$VECTRIX_VERSION/repository/." "$RUNNER_TEMP/m2/"
+      - name: Install the verified DynamisGPU and Vectrix release bundles
+        run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
       - name: Verify
         run: mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" clean verify
 
@@ -50,17 +37,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-      - name: Install the DynamisGPU and Vectrix release bundles
-        run: |
-          mkdir -p "$RUNNER_TEMP/m2"
-          curl -fsSL -o "$RUNNER_TEMP/dgpu.zip" \
-            "https://github.com/ljramones/DynamicGPU/releases/download/v$DYNAMISGPU_VERSION/dynamisgpu-$DYNAMISGPU_VERSION-maven.zip"
-          curl -fsSL -o "$RUNNER_TEMP/vectrix.zip" \
-            "https://github.com/ljramones/vectrix/releases/download/v$VECTRIX_VERSION/vectrix-$VECTRIX_VERSION-maven.zip"
-          unzip -q -o "$RUNNER_TEMP/dgpu.zip" -d "$RUNNER_TEMP"
-          unzip -q -o "$RUNNER_TEMP/vectrix.zip" -d "$RUNNER_TEMP"
-          cp -R "$RUNNER_TEMP/dynamisgpu-$DYNAMISGPU_VERSION/repository/." "$RUNNER_TEMP/m2/"
-          cp -R "$RUNNER_TEMP/vectrix-$VECTRIX_VERSION/repository/." "$RUNNER_TEMP/m2/"
+      - name: Install the verified DynamisGPU and Vectrix release bundles
+        run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
       - name: Tests including the real-checkpoint hardware test
         run: |
           python3 scripts/with-benchmark-lock.py -- mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" \

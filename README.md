@@ -39,7 +39,7 @@ Run with `--enable-native-access=ALL-UNNAMED`. The Metal bridge is a native libr
 
 ## Build
 
-DynamisGPU and Vectrix are published as GitHub release bundles in Maven repository layout. Install them into your local repository once, as CI does, then build:
+DynamisGPU and Vectrix are published as GitHub release bundles in Maven repository layout. `MAVEN_REPOSITORY=~/.m2/repository .github/scripts/install-bundles.sh` downloads both, verifies their SHA-256 and installs them, as CI does. Manually:
 
 ```sh
 curl -fsSLO https://github.com/ljramones/DynamicGPU/releases/download/v1.17.1/dynamisgpu-1.17.1-maven.zip
