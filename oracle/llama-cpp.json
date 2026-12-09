@@ -1,0 +1,19 @@
+{
+  "repository": "https://github.com/ggml-org/llama.cpp.git",
+  "tag": "b12977",
+  "commit": "1579b02545274244eb159d204218d8dfab37baf0",
+  "cmake": [
+    "-G", "Ninja",
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DGGML_METAL=ON",
+    "-DGGML_METAL_EMBED_LIBRARY=ON",
+    "-DGGML_NATIVE=ON",
+    "-DGGML_BACKEND_DL=OFF",
+    "-DLLAMA_CURL=OFF",
+    "-DLLAMA_BUILD_TESTS=OFF",
+    "-DLLAMA_BUILD_EXAMPLES=OFF",
+    "-DLLAMA_BUILD_SERVER=OFF"
+  ],
+  "targets": ["llama", "llama-bench"]
+}

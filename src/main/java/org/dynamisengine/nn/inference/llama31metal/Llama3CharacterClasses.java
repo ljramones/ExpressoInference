@@ -2,8 +2,9 @@ package org.dynamisengine.nn.inference.llama31metal;
 
 import java.util.Arrays;
 
-/** Pinned Unicode number, letter and whitespace transitions for llama.cpp b1b770d9.
- * Regenerated from the native classification by src/test/tokenizer/character_ranges.cpp. */
+/** Pinned Unicode number, letter and whitespace transitions of llama.cpp's classifier: generated from b1b770d9 and
+ * identical for the source-built oracle 1579b025 (b12977). src/test/tokenizer/verify.py regenerates them with
+ * character_ranges.cpp and requires this table to match. */
 final class Llama3CharacterClasses {
     static final int OTHER = 0, LETTER = 1, NUMBER = 2, SPACE = 3;
     private Llama3CharacterClasses() {}
