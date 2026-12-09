@@ -25,6 +25,26 @@ public final class LlamaModel implements AutoCloseable {
     /** Wall clock nanoseconds. The phase counters are contained in totalReadyNs. */
     public record LoadTimes(long totalReadyNs, long ggufOpenAndValidationNs, long matrixRepackNs,
                             long uploadAndWaitNs, long reconstructionRangeNs) {}
+    /** The GPU time of one dispatch in a profiled step, by its kernel label. */
+    public record DispatchTime(String label, long gpuNs) {}
+    /**
+     * One submitted step: the token rows it appended, the logit rows it read back, the wall time from building the
+     * command to the returned logits, and the GPU execution time from the device's timestamps (-1 without them).
+     * {@code dispatches} holds per-dispatch GPU times while {@link #profileDispatches(boolean)} is on, and is empty otherwise.
+     */
+    public record StepTiming(int rows, int outputRows, long wallNs, long gpuNs, List<DispatchTime> dispatches) {
+        public StepTiming { dispatches = List.copyOf(dispatches); }
+    }
+    /** KV pages shared by all sessions: tokens per page, pages in the pool, pages in use now and the most ever in use. */
+    public record KvUsage(int pageTokens, int poolPages, int usedPages, int highWaterPages) {}
+    /**
+     * Timing of a session's last {@link Session#generate}: from the call to the first selected token (prompt
+     * processing plus selection), then between consecutive selected tokens.
+     */
+    public record GenerationTiming(long timeToFirstTokenNs, long[] interTokenNs) {
+        public GenerationTiming { interTokenNs = interTokenNs.clone(); }
+        @Override public long[] interTokenNs() { return interTokenNs.clone(); }
+    }
 
     private final Thread owner = Thread.currentThread();
     private final Gguf file;
@@ -126,6 +146,15 @@ public final class LlamaModel implements AutoCloseable {
     public int vocabularySize() { return MetalGraph.VOCAB; }
     public int capacity() { return capacity; }
     public LoadTimes loadTimes() { return times; }
+    /** Timing of the most recently submitted step on any session, or null before the first. */
+    public synchronized StepTiming lastStep() { requireOpen(); return graph.lastStep(); }
+    /** Current and peak KV page use across all sessions. */
+    public synchronized KvUsage kvUsage() { requireOpen(); return graph.kvUsage(); }
+    /**
+     * Record per-dispatch GPU times for later steps ({@link StepTiming#dispatches()}). Metal then gives every dispatch
+     * its own encoder, so profiled steps run slower; the results are unchanged.
+     */
+    public synchronized void profileDispatches(boolean enabled) { requireOpen(); graph.profileDispatches(enabled); }
     /** Number of immutable weight matrices qualified for the optional reconstructed 512-row prefill. */
     public synchronized int reconstructionWeightCount() { requireOpen(); return graph.directWeights(); }
     public synchronized LlamaTokenizer tokenizer() {
@@ -328,6 +357,7 @@ public final class LlamaModel implements AutoCloseable {
         private PagedKvCache.Sequence sequence;
         private final PrefillPrecision precision;
         private PendingQuestion pending;
+        private GenerationTiming lastGeneration;
 
         private Session(PagedKvCache.Sequence sequence, PrefillPrecision precision) {
             this.sequence = sequence;
@@ -361,6 +391,9 @@ public final class LlamaModel implements AutoCloseable {
             requireLive();
             if (pending != null) throw new IllegalStateException("Finish or cancel the pending question first");
         }
+        /** Timing of this session's last completed {@link #generate}, or null before the first. */
+        public GenerationTiming lastGeneration() { synchronized (LlamaModel.this) { requireLive(); return lastGeneration; } }
+
         /** Committed position; staged private rows become visible when their question finishes. */
         public int position() { synchronized (LlamaModel.this) { requireLive(); return sequence.tokens(); } }
 
@@ -431,15 +464,25 @@ public final class LlamaModel implements AutoCloseable {
                 int[] stops=extraStops.clone();
                 for(int token:stops) checkId(token);
                 Arrays.sort(stops);
+                long start=System.nanoTime();
                 float[] logits=prefill(prompt);
                 int[] tokens=new int[maxNewTokens];
-                for (int i=0;i<tokens.length;i++) {
-                    int token=sampler.next(logits);
-                    tokens[i]=token;
-                    logits=decode(token);
-                    if(isEndOfGeneration(token) || Arrays.binarySearch(stops,token)>=0) return Arrays.copyOf(tokens,i+1);
+                long[] selected=new long[maxNewTokens];
+                int count=0;
+                try {
+                    while (count<tokens.length) {
+                        int token=sampler.next(logits);
+                        selected[count]=System.nanoTime();
+                        tokens[count++]=token;
+                        logits=decode(token);
+                        if(isEndOfGeneration(token) || Arrays.binarySearch(stops,token)>=0) return Arrays.copyOf(tokens,count);
+                    }
+                    return tokens;
+                } finally {
+                    long[] gaps=new long[Math.max(0,count-1)];
+                    for (int i=1;i<count;i++) gaps[i-1]=selected[i]-selected[i-1];
+                    lastGeneration=new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps);
                 }
-                return tokens;
             }
         }
 
