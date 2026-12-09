@@ -18,5 +18,5 @@ install_bundle() {
 mkdir -p "$repository"
 install_bundle dynamis-parent dynamis-parent 1.0.1 255cb2855ca4829ac965c10b99d61c046fd1b9b4b0f46ddaaade1c54ed761bff
 install_bundle vectrix vectrix 5.0.0 b68f1539d3c6d378c284ad8fdbdb80ebe1d355f149e194656d60b039878902c2
-install_bundle DynamicGPU dynamisgpu 2.0.0 d067e34a94709a59e8fcbb2c49088a8c465ac789c17f8bc57d47161d7ac70ab0
+install_bundle DynamisGPU dynamisgpu 2.0.0 d067e34a94709a59e8fcbb2c49088a8c465ac789c17f8bc57d47161d7ac70ab0
 install_bundle DynamisMLKernels dynamis-ml-kernels 0.1.1 3db3de0728476adc667f266f01f5f5798d529cd1db1789f3b3e76e599c0c71a7
