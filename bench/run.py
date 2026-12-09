@@ -112,7 +112,7 @@ def build_engine():
     subprocess.run(['mvn', '-B', '-q', '-ntp', f'-Dmaven.repo.local={m2}', '-DskipTests', 'clean', 'package',
                     'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath', '-DincludeScope=runtime',
                     '-Dmdep.outputFile=target/runtime-cp.txt'], cwd=REPO, check=True)
-    jars = list((REPO / 'target').glob('expresso-inference-*.jar'))
+    jars = [j for j in (REPO / 'target').glob('expresso-inference-*.jar') if not j.name.endswith('-sources.jar')]
     if len(jars) != 1:
         sys.exit('expected one engine JAR')
     cp = os.pathsep.join([str(jars[0]), (REPO / 'target/runtime-cp.txt').read_text().strip()])
