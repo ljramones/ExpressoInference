@@ -8,15 +8,15 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 | Artifact | Coordinate |
 |---|---|
-| Engine | `org.dynamisengine:expresso-inference:0.1.0-SNAPSHOT` |
+| Engine | `org.dynamisengine:expresso-inference:0.1.0` (GitHub release [`v0.1.0`](https://github.com/ljramones/ExpressoInference/releases/tag/v0.1.0); [release notes](docs/release-notes-0.1.0.md)) |
 | JPMS automatic module | `org.dynamisengine.expresso.inference` |
 | Java package | `org.dynamisengine.nn.inference.llama31metal` (unchanged from NNJava) |
 
-A consumer declares only the engine. Maven resolves the runtime transitively:
+A consumer declares only the engine. Maven resolves the runtime transitively. Install the runtime bundles first (as `.github/scripts/install-bundles.sh` does), then the engine's bundle from the GitHub release: `sh install.sh` inside `expresso-inference-0.1.0-maven.zip`, after checking its SHA-256 against the release's `SHA256SUMS`.
 
 | Runtime dependency | Version | Source |
 |---|---|---|
-| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | `0.1.0` | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.1.0` (LLM kernels shared with NNJava) |
+| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | `0.1.1` | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.1.1` (LLM kernels shared with NNJava) |
 | `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | `2.0.0` | DynamisGPU GitHub release `v2.0.0`; qualification in [docs/runtime.md](docs/runtime.md) |
 | `org.dynamisengine:vectrix-core` | `5.0.0` | Vectrix GitHub release `v5.0.0` |
 
@@ -24,7 +24,7 @@ A consumer declares only the engine. Maven resolves the runtime transitively:
 <dependency>
   <groupId>org.dynamisengine</groupId>
   <artifactId>expresso-inference</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.1.0</version>
 </dependency>
 ```
 
@@ -53,7 +53,7 @@ After packaging, the public text example runs from this directory:
 
 ```sh
 mvn package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-cp.txt
-EXPRESSO_CP="target/expresso-inference-0.1.0-SNAPSHOT.jar:$(cat target/runtime-cp.txt)"
+EXPRESSO_CP="target/expresso-inference-0.1.0.jar:$(cat target/runtime-cp.txt)"
 java --enable-native-access=ALL-UNNAMED -cp "$EXPRESSO_CP" examples/Generate.java "$GGUF" "The largest planet is"
 ```
 
