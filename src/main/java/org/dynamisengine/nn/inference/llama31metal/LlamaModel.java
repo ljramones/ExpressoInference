@@ -155,6 +155,8 @@ public final class LlamaModel implements AutoCloseable {
      * its own encoder, so profiled steps run slower; the results are unchanged.
      */
     public synchronized void profileDispatches(boolean enabled) { requireOpen(); graph.profileDispatches(enabled); }
+    /** Phase 2a instrument: projection input capture (package-private; null switches it off). */
+    synchronized void captureProjections(MetalGraph.ProjectionCapture capture) { requireOpen(); graph.captureProjections(capture); }
     /** Number of immutable weight matrices qualified for the optional reconstructed 512-row prefill. */
     public synchronized int reconstructionWeightCount() { requireOpen(); return graph.directWeights(); }
     public synchronized LlamaTokenizer tokenizer() {
