@@ -279,8 +279,9 @@ def main():
             results.setdefault('comparison', {})[d] = dict(expresso=e and {k: e[k] for k in ('decode_tok_s', 'floor_pct', 'prompt_tok_s')},
                                                            expresso_sustained=sus_v, llama_cpp=l, mlx=x)
         if results.get('mlx_batch4'):
-            lines += ['', f"MLX at batch 4, {INPUTS['suite']['comparison_depths'][0]:,} context: {fmt(results['mlx_batch4']['decode'])} tok/s per stream "
-                      f"({fmt(results['mlx_batch4']['decode'] * 4)} aggregate)."]
+            # mlx_lm.benchmark reports the batch's aggregate generation rate.
+            lines += ['', f"MLX at batch 4, {INPUTS['suite']['comparison_depths'][0]:,} context: {fmt(results['mlx_batch4']['decode'])} tok/s aggregate "
+                      f"({fmt(results['mlx_batch4']['decode'] / 4)} per stream)."]
         lines += ['']
 
     # Per-kernel floors
@@ -292,7 +293,9 @@ def main():
             prof[(tier, int(depth))] = (summary(out, r), {l[0]: float(l[3]) for l in rows})
     if prof and inventory:
         kinds = {'qgemm.skinny': ('attn_q', 'attn_output', 'output'), 'qgemm.skinny.q#k.kv': ('attn_k', 'attn_v'),
-                 'qgemm.skinny.q#k.fused-up-gate': ('ffn_up', 'ffn_gate'), 'qgemm.skinny.q#k.down': ('ffn_down',)}
+                 'qgemm.skinny.q#k.fused-up-gate': ('ffn_up', 'ffn_gate'), 'qgemm.skinny.q#k.down': ('ffn_down',),
+                 # the reproducible tier runs every projection, including the vocabulary head, through TILED
+                 'qgemm.tiled': ('attn_q', 'attn_k', 'attn_v', 'attn_output', 'ffn_up', 'ffn_gate', 'ffn_down', 'output')}
         lines += ['## Per-kernel time and floor', '',
                   'Per-dispatch GPU times from a profiled decode cycle (each dispatch in its own encoder), scaled so they sum to the '
                   'unprofiled GPU time per token. Weights stream from memory each step (4.6 GB per token, far beyond the 36 MB system cache), '
