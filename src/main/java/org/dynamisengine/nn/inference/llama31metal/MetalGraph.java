@@ -41,6 +41,9 @@ final class MetalGraph implements AutoCloseable {
     private GpuBuffer directScratch;
     private Quantize unpack;
     private GemmF16 dense;
+    private boolean profileDispatches;
+    private LlamaModel.StepTiming lastStep;
+    private int highWaterPages;
 
     /** Set between requests on this single-owner synchronous session. Zero signals exact fallback. */
     public int prefillReconstruction(boolean requested) {
@@ -70,6 +73,12 @@ final class MetalGraph implements AutoCloseable {
     long uploadNs() { return uploadNs; }
     long rangeNs() { return rangeNs; }
     int directWeights() { return directPrefill ? eligibleProjections : 0; }
+    void profileDispatches(boolean enabled) { profileDispatches = enabled; }
+    LlamaModel.StepTiming lastStep() { return lastStep; }
+    LlamaModel.KvUsage kvUsage() {
+        var stats = cache.stats();
+        return new LlamaModel.KvUsage(PAGE, stats.pages(), stats.pages() - stats.free(), highWaterPages);
+    }
 
     /** Open with an externally owned device; device closure also cleans up a partially loaded model. */
     MetalGraph(GpuDevice device, Gguf file, int capacity, boolean allowReconstruction) {
@@ -247,6 +256,7 @@ final class MetalGraph implements AutoCloseable {
 
     /** The session layer validates token IDs, positions and capacity before submitting. */
     float[][] append(List<Input> inputs, int[] outputs, boolean reconstruct) {
+        long started = System.nanoTime();
         int count = 0;
         var segments = new ArrayList<Rows>(inputs.size());
         for (var segment : inputs) {
@@ -267,10 +277,14 @@ final class MetalGraph implements AutoCloseable {
         }
         var result = new float[outputs.length][];
         try (var e = device.encoder()) {
+            boolean profiled = profileDispatches;
+            if (profiled) e.profile();
             try (var dst = x0.slice(0, input.capacity()); var p = positions.slice(0, pos.capacity())) {
                 e.upload(dst, input.array()).upload(p, pos.array());
             }
             for (var segment : segments) cache.reserve(e, segment.sequence(), segment.count());
+            var kv = cache.stats();
+            highWaterPages = Math.max(highWaterPages, kv.pages() - kv.free());
             var ropeErrors = count == 1 ? e.batchErrors(layers.length * 2) : null;
             for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, ropeErrors, reconstruct);
             var reads = new GpuReadback[outputs.length];
@@ -287,6 +301,11 @@ final class MetalGraph implements AutoCloseable {
                     result[j] = new float[VOCAB];
                     ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
                 }
+                long gpuNs = submission.gpuTime().map(Duration::toNanos).orElse(-1L);
+                var dispatches = profiled ? submission.dispatchTimings().stream()
+                        .map(d -> new LlamaModel.DispatchTime(d.label() == null ? "" : d.label(), d.time().toNanos())).toList()
+                        : List.<LlamaModel.DispatchTime>of();
+                lastStep = new LlamaModel.StepTiming(count, outputs.length, System.nanoTime() - started, gpuNs, dispatches);
             }
         }
         return result;

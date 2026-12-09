@@ -25,8 +25,10 @@ static std::string unhex(const std::string& x) {
 int main(int argc,char** argv) {
     if (argc!=4) return 2;
     try {
-        check(ggml_backend_load("/opt/homebrew/opt/ggml/libexec/libggml-cpu-apple_m4.so"),"CPU backend");
-        auto mp=llama_model_default_params(); mp.n_gpu_layers=0;mp.vocab_only=true;
+        // The pinned source build (oracle/build.py) links its backends in; use only the CPU device.
+        auto cpu=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);check(cpu!=nullptr,"CPU backend");
+        ggml_backend_dev_t devices[]={cpu,nullptr};
+        auto mp=llama_model_default_params(); mp.devices=devices;mp.n_gpu_layers=0;mp.vocab_only=true;
         auto model=llama_model_load_from_file(argv[1],mp);check(model,"model vocab load");
         auto v=llama_model_get_vocab(model);auto n=llama_vocab_n_tokens(v);
         check(n==128256,"vocabulary width");fs::path out=argv[3];

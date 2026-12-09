@@ -57,6 +57,18 @@ EXPRESSO_CP="target/expresso-inference-0.1.0-SNAPSHOT.jar:$(cat target/runtime-c
 java --enable-native-access=ALL-UNNAMED -cp "$EXPRESSO_CP" examples/Generate.java "$GGUF" "The largest planet is"
 ```
 
+## Releasing
+
+Releases are GitHub Maven bundles, like the runtime. In the release commit, set the version in `pom.xml` (the script refuses a `-SNAPSHOT`) and `project.build.outputTimestamp` to the release date. Then build against the verified runtime bundles in an isolated repository:
+
+```sh
+M2=$(mktemp -d)
+MAVEN_REPOSITORY="$M2" .github/scripts/install-bundles.sh
+scripts/package-release.sh -Dmaven.repo.local="$M2"
+```
+
+The script runs `mvn clean deploy` to a file repository in `target/release/repository` (further arguments go to Maven) and writes `target/release/expresso-inference-<version>-maven.zip`. The zip holds that repository (JAR, sources JAR, POM), `README.txt` listing the runtime bundles and their SHA-256, and `install.sh`. `target/release/SHA256SUMS` lists the zip and the JAR. The build is reproducible: two builds from one commit give identical assets, so run it twice in separate clones and compare `SHA256SUMS` before uploading. Consumers install the zip by its SHA-256, as `.github/scripts/install-bundles.sh` installs the runtime.
+
 ## Model and session contract
 
 `LlamaModel.open(path, capacity)` selects the packed-weight route. RoPE frequency factors, matrix dimensions, file type, tokenizer family, tensor count and expected quantized matrices are validated before opening Metal. Repacking preserves the original GGML codes and block parameters. The GGUF is memory-mapped and embeddings are dequantized on demand. The file backing the model must remain immutable for the model's lifetime.
@@ -87,6 +99,14 @@ For a single-token append, the model batches its 64 checked query and key rotati
 The original checkpoint sequence passed all nine frozen native logit checks in both modes. On three independent documents Step 12 selected 45 positions covering close decisions and decode after the reconstructed prefix. Packed and reconstructed NNJava each passed 43 of 45 native checks. Their worst KL divergences were 0.02174 and 0.02296 nats, respectively, against the declared 0.01 bound. Reconstructed and packed outputs passed all 45 pairwise tolerances; one top-token decision differed. The public default remains packed. Both routes retain the model-level limitations shown by these independent checks.
 
 The production artifact contains the model, GPU graph, GGUF reader, range checker and tokenizer. The graph and reader were extracted from the previously verified real-checkpoint harness; profiling, frozen inputs and experimental server code stay outside the jar. The engine has no NNJava or training dependency. Performance figures are specific to the measured 40-core M4 Max.
+
+## Public benchmarks
+
+`python3 bench/run.py OUTPUT` regenerates the published tables (engine by depth, llama.cpp and MLX on the same machine, per-kernel floors, the accuracy gates) from SHA-256-pinned inputs, with the llama.cpp oracle built from a pinned source commit. See [bench/README.md](bench/README.md).
+
+## Observability
+
+`LlamaModel.lastStep()` reports the most recent step's rows, wall time and GPU time (from the device's timestamps), and, while `profileDispatches(true)` is on, each dispatch's GPU time. `kvUsage()` reports the shared KV pool's pages in use and its high-water mark. `Session.lastGeneration()` reports the last `generate` call's time to first token and inter-token gaps. None of them changes a result.
 
 ## Hardware comparison through the packaged API
 

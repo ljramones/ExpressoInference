@@ -2,7 +2,7 @@
 
 | Artifact | Version | Source |
 |---|---|---|
-| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | 0.1.0 | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.1.0` (bundle SHA-256 `26b875bd874cd869…`) |
+| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | 0.1.1 | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.1.1` (bundle SHA-256 `3db3de0728476adc…`) |
 | `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | 2.0.0 | DynamisGPU GitHub release `v2.0.0` (bundle SHA-256 `d067e34a94709a59…`) |
 | `org.dynamisengine:vectrix-core` | 5.0.0 | Vectrix GitHub release `v5.0.0` (bundle SHA-256 `b68f1539d3c6d378…`) |
 
@@ -28,13 +28,15 @@ Paired timing (campaign 4): same machine and protocol as below, four ABBA pairs 
 | 32K decode, tok/s | 32.88 | 31.91 | −2.96% | 0/4 |
 | 32K prefix setup, tok/s | 345.9 | 334.8 | −3.20% | 0/4 |
 
-The 32K decode cost is outside 1.17.1's run-to-run range and consistent across pairs. It traces to NNJava `801165c` (2026-12-06), which regenerated the decode attention shaders and replaced a split cap with an online chunk loop; the kernels carry that change into DynamisMLKernels. It is not fixed yet. The move from NNJava's kernel modules to DynamisMLKernels changed no class or shader: all 410 GPU and 26 CPU JAR entries are byte-identical apart from Maven metadata, so these results carry over to the DynamisMLKernels build.
+**Correction (2026-12-08): the 32K cost in this table was mostly thermal.** Campaign 4 ran back to back, and this laptop throttles its GPU by 10–15% under sustained load. With a 90 s idle before every run (campaign 7, four ABBA pairs), the current stack is 0.95% slower than 1.17.1 at 32K decode (38.32 vs 38.69 tok/s) and 0.8% faster at 32K prefix setup, with byte-identical outputs. No code cause was found: the decode shaders are functionally identical, and the `attentionExp` branch NNJava `801165c` added is folded away. The investigation is in the split evidence (`32K-REGRESSION.md`). The move from NNJava's kernel modules to DynamisMLKernels changed no class or shader: all 410 GPU and 26 CPU JAR entries are byte-identical apart from Maven metadata, so these results carry over to the DynamisMLKernels build.
 
 **Final releases (2026-12-08).** On Vectrix 5.0.0, DynamisGPU 2.0.0 and DynamisMLKernels 0.1.0:
 - the unit tests, `PackedQuestionsHardwareTest` and tokenizer parity pass;
 - all nine 4K positions pass the llama.cpp gates and are byte-identical to the qualified engine capture.
 
 None of these releases changes a class or shader the engine uses relative to the alpha builds qualified above.
+
+**DynamisMLKernels 0.1.1 (2026-12-08).** The only change is `AttentionF16`'s routing: the exact 256-key paged decode, byte-equal to the generic decode, now applies at every depth with 256-key ranges (4,097 to 262,144 keys), not only at the benchmarked depths. The 4K and 32K gate depths already used it, so their outputs are unchanged; other depths decode faster with the same results.
 
 ## DynamisGPU 1.17.1 (previous runtime)
 
