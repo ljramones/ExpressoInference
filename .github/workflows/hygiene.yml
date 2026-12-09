@@ -1,0 +1,16 @@
+name: Hygiene
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  no-home-paths:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No home-directory paths in tracked files
+        run: bash .github/scripts/check-no-home-paths.sh

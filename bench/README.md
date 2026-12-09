@@ -14,7 +14,7 @@ It re-executes itself under `caffeinate` and the shared GPU lock (`scripts/with-
 4. runs the sections in order (each run is a fresh process, logged in `runs.jsonl`);
 5. writes `report.md` and `results.json` with `bench/report.py`.
 
-A full run takes about three and a half hours on the 40-core M4 Max. `--sections` picks a subset; `EXPRESSO_BENCH_SUITE` overrides keys of `inputs.json`'s `suite` for trial runs and is recorded in `environment.json`.
+A full run takes about three and a half hours on the 40-core M4 Max. To publish a record in the repository, use `python3 bench/publish.py OUTPUT bench/results/<date>-<machine>/campaign`. It drops logit dumps and compiled classes, gzips large logs and writes the home directory as `~`; CI's Hygiene check refuses home paths in tracked files. `--sections` picks a subset; `EXPRESSO_BENCH_SUITE` overrides keys of `inputs.json`'s `suite` for trial runs and is recorded in `environment.json`.
 
 ## Sections
 
