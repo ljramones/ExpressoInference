@@ -1,0 +1,164 @@
+{
+  "started": "2026-12-09T00:52:19-0500",
+  "machine": {
+    "model": "Mac16,5",
+    "chip": "Apple M4 Max",
+    "memory_bytes": 137438953472,
+    "gpu_cores": 40,
+    "macos": "27.0.1",
+    "build": "26A434",
+    "arch": "arm64",
+    "java": "openjdk version \"25.0.4\" 2026-07-21 LTS",
+    "power": {
+      "source": "Now drawing from 'AC Power'",
+      "on_ac": true,
+      "powermode": 2
+    },
+    "thermal": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+  },
+  "sections": [
+    "gates",
+    "bandwidth",
+    "sweep",
+    "repeats",
+    "profile",
+    "llama.cpp",
+    "mlx",
+    "sustained"
+  ],
+  "revision": "4a3120230863cdb3e2984954b5327f90129cc2ea",
+  "dirty": false,
+  "inputs": {
+    "model": "667b0c1932bc6ffc593ed1d03f895bf2dc8dc6df21db3042284a6f4416b06a29",
+    "tokens_4k": "739dd274ff9db7dd02db5f1133f29488846ac3ec1c967ea1c539279b84abab19",
+    "tokens_32k": "d06c91e17fb9ed318b48cb02339eae7c344c9273afd6d992cf533e4ea6ad8ed4",
+    "fixtures_sha256sums": "2ddd85779a1c3e109f1602fdcf6b6d85670dd84fe54025f138c033c57c943e1c"
+  },
+  "fixtures": "~/actions-runner/fixtures/expresso",
+  "engine": {
+    "jar_sha256": "21ff57a741cec532ac20b191a9e001341775284641c1fb74ae4e67654b90545e",
+    "runtime": {
+      "dynamis-gpu-api-2.0.0.jar": "a171eb6af6c7b8b8d55162888cf640b307dcd76667a3d3f617c6c47fad0579cf",
+      "dynamis-gpu-metal-2.0.0.jar": "eb952e29b059b2bb69dbbbab3a6709615ef9f450d2f38aec3b4601e9c58ba379",
+      "dynamis-ml-kernels-gpu-0.1.1.jar": "b27840ace3d37b4ab1d14955f9f124d054ec21f317f7666b2bcb8fd6df40b10e",
+      "dynamis-gpu-kernels-2.0.0.jar": "5b63f61cfaa50b9f08339fc5d1f304c55f7e1fdf7f96374bce9dfb1e03138d09",
+      "dynamis-ml-kernels-cpu-0.1.1.jar": "903f81bd32f7fad0575c89e9ca8adb6d071f4e940c55ed5eaf88238ff613209b",
+      "vectrix-core-5.0.0.jar": "54f61a5167bd03f90ad955745f3364ef4cfb4ebd1327fb9a9ad26e34ca269baa"
+    }
+  },
+  "oracle": {
+    "dir": "~/.cache/expresso-oracle/llama.cpp-1579b0254527",
+    "repository": "https://github.com/ggml-org/llama.cpp.git",
+    "tag": "b12977",
+    "commit": "1579b02545274244eb159d204218d8dfab37baf0",
+    "cmake": [
+      "-G",
+      "Ninja",
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DBUILD_SHARED_LIBS=ON",
+      "-DGGML_METAL=ON",
+      "-DGGML_METAL_EMBED_LIBRARY=ON",
+      "-DGGML_NATIVE=ON",
+      "-DGGML_BACKEND_DL=OFF",
+      "-DLLAMA_CURL=OFF",
+      "-DLLAMA_BUILD_TESTS=OFF",
+      "-DLLAMA_BUILD_EXAMPLES=OFF",
+      "-DLLAMA_BUILD_SERVER=OFF"
+    ],
+    "targets": [
+      "llama",
+      "llama-bench"
+    ],
+    "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+    "sdk": "27.2",
+    "macos": "27.0.1",
+    "machine": "arm64",
+    "tool_sources": {
+      "oracle/reference.cpp": "d35ae97a793fafb884a24ae6a30dc9df1eaeac0ef6858f1931b5a1be30895043",
+      "src/test/tokenizer/oracle.cpp": "94edd9d420faf73db42091448437380f2a0c046f980fd459226d82269018b386",
+      "src/test/tokenizer/character_ranges.cpp": "97affb5693a4f8fc813b7c4e882392643d58cd0cd4ff68cec8d9f6bf26cdd8d1"
+    },
+    "binaries": {
+      "src/build/bin/libggml-base.1.2.0.dylib": "b4717c9f629525295b12a8526d86b19e8a0e6641e688e1ce2caa3dab59f296cd",
+      "src/build/bin/libggml-base.1.dylib": "b4717c9f629525295b12a8526d86b19e8a0e6641e688e1ce2caa3dab59f296cd",
+      "src/build/bin/libggml-base.dylib": "b4717c9f629525295b12a8526d86b19e8a0e6641e688e1ce2caa3dab59f296cd",
+      "src/build/bin/libggml-blas.1.2.0.dylib": "8e5d25f0f0100afad3544f2806e2752f6ce92217e67d81372d579b7f7ba54c0e",
+      "src/build/bin/libggml-blas.1.dylib": "8e5d25f0f0100afad3544f2806e2752f6ce92217e67d81372d579b7f7ba54c0e",
+      "src/build/bin/libggml-blas.dylib": "8e5d25f0f0100afad3544f2806e2752f6ce92217e67d81372d579b7f7ba54c0e",
+      "src/build/bin/libggml-cpu.1.2.0.dylib": "e50a9685800bee5b618170ef385c5d6ee1f627244522c06c4b9a17f24ea2cfb2",
+      "src/build/bin/libggml-cpu.1.dylib": "e50a9685800bee5b618170ef385c5d6ee1f627244522c06c4b9a17f24ea2cfb2",
+      "src/build/bin/libggml-cpu.dylib": "e50a9685800bee5b618170ef385c5d6ee1f627244522c06c4b9a17f24ea2cfb2",
+      "src/build/bin/libggml-metal.1.2.0.dylib": "7f2d0f8356b46c07c58dabb8cf82f785ae671364dbc29ff7187dd74231f9af4b",
+      "src/build/bin/libggml-metal.1.dylib": "7f2d0f8356b46c07c58dabb8cf82f785ae671364dbc29ff7187dd74231f9af4b",
+      "src/build/bin/libggml-metal.dylib": "7f2d0f8356b46c07c58dabb8cf82f785ae671364dbc29ff7187dd74231f9af4b",
+      "src/build/bin/libggml.1.2.0.dylib": "ca2c41eb7e90fbf3889b688ecba23da448e5a3d4cf95b8cddaa3f903cb1ff234",
+      "src/build/bin/libggml.1.dylib": "ca2c41eb7e90fbf3889b688ecba23da448e5a3d4cf95b8cddaa3f903cb1ff234",
+      "src/build/bin/libggml.dylib": "ca2c41eb7e90fbf3889b688ecba23da448e5a3d4cf95b8cddaa3f903cb1ff234",
+      "src/build/bin/libllama-bench-impl.dylib": "4f747441359c795e7a43d6a3ad0fed062790cb8bcb1f665125609f77d15446fc",
+      "src/build/bin/libllama-common.1.1.1.dylib": "b71813da9a9f75edffea0e99097ef45e86fb9f6f85d96d0e95e389a94a0e8966",
+      "src/build/bin/libllama-common.1.dylib": "b71813da9a9f75edffea0e99097ef45e86fb9f6f85d96d0e95e389a94a0e8966",
+      "src/build/bin/libllama-common.dylib": "b71813da9a9f75edffea0e99097ef45e86fb9f6f85d96d0e95e389a94a0e8966",
+      "src/build/bin/libllama.1.1.1.dylib": "297c5113dd0ff2c52d476b3197fc9ae449194afb953d4b3c831cda34595726dd",
+      "src/build/bin/libllama.1.dylib": "297c5113dd0ff2c52d476b3197fc9ae449194afb953d4b3c831cda34595726dd",
+      "src/build/bin/libllama.dylib": "297c5113dd0ff2c52d476b3197fc9ae449194afb953d4b3c831cda34595726dd",
+      "src/build/bin/llama-bench": "c301f9564d2ca5b9924692bab1372380ce1a5dded76e7eb899768d3608da08c3",
+      "tools/character-ranges": "26a78971e314a9238069f069a0f0943ab2adf808c4536ec24f03182476ce2664",
+      "tools/reference": "a2094373604e4d27028431f3cc3e0039fc2349b87c616584cf717cda1ea7333f",
+      "tools/tokenizer-oracle": "cb4af15e6e94cc30e8633e9e8e7bb06d040d6329324ee0977ac3a1e0ba5df660"
+    }
+  },
+  "mlx": {
+    "python": "~/.cache/expresso-bench/mlx-venv/bin/python",
+    "model_dir": "~/.cache/expresso-bench/hf/hub/models--mlx-community--Meta-Llama-3.1-8B-Instruct-4bit/snapshots/241a666dad6cb93c8ff213d39a7f34a36bf26db4",
+    "hf_home": "~/.cache/expresso-bench/hf",
+    "versions": [
+      "mlx-lm==0.32.2",
+      "mlx==0.32.5"
+    ]
+  },
+  "suite": {
+    "cooldown_seconds": 90,
+    "sweep_depths": [
+      1024,
+      2048,
+      3072,
+      4096,
+      6144,
+      8192,
+      12288,
+      16384,
+      24576,
+      28672,
+      31872,
+      32768
+    ],
+    "sweep_passes": 2,
+    "repeat_depths": [
+      4096,
+      32768
+    ],
+    "repeats": 3,
+    "prefill_precision": "direct",
+    "decode_tokens": 128,
+    "decode_cycles": 4,
+    "generation_cycles": 2,
+    "profile_depths": [
+      4096,
+      32768
+    ],
+    "comparison_depths": [
+      4096,
+      32768
+    ],
+    "sustained_runs": 4
+  },
+  "finished": "2026-12-09T03:26:04-0500",
+  "machine_after": {
+    "power": {
+      "source": "Now drawing from 'AC Power'",
+      "on_ac": true,
+      "powermode": 2
+    },
+    "thermal": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+  }
+}

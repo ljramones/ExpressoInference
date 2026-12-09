@@ -1,0 +1,17 @@
+1 cooled 03:31:42 Now drawing from 'AC Power' powermode=2
+  exit=0 03:33:36
+2 back-to-back 03:33:36 Now drawing from 'AC Power' powermode=2
+  exit=0 03:35:27
+3 cooled 03:36:57 Now drawing from 'AC Power' powermode=2
+  exit=0 03:38:51
+4 back-to-back 03:38:51 Now drawing from 'AC Power' powermode=2
+  exit=0 03:40:42
+5 cooled 03:42:12 Now drawing from 'AC Power' powermode=2
+  exit=0 03:44:06
+6 back-to-back 03:44:06 Now drawing from 'AC Power' powermode=2
+  exit=0 03:45:58
+7 cooled 03:47:28 Now drawing from 'AC Power' powermode=2
+  exit=0 03:49:21
+8 back-to-back 03:49:21 Now drawing from 'AC Power' powermode=2
+  exit=0 03:51:12
+done

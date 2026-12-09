@@ -1,0 +1,2 @@
+Dec 09, 2026 4:21:05 A.M. org.dynamisengine.gpu.api.compute.kit.DeviceProfiles forDevice
+INFO: GPU profile matched=true DeviceFingerprint[backend=METAL, coreCount=40, minSubgroupSize=32, maxSubgroupSize=32, maxGroupThreads=1024, maxGroupSharedBytes=32768, shaderFeatures=[FUSED_FMA, SUBGROUP_BASIC, SUBGROUP_MATRIX_F16, SUBGROUP_ARITHMETIC, ATOMIC_FLOAT32_ADD, SUBGROUP_VOTE, SUBGROUP_SHUFFLE, SUBGROUP_BALLOT]]

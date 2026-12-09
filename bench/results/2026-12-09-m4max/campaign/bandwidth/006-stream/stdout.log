@@ -1,0 +1,5 @@
+device: Apple M4 Max
+read_gb_s_median 498.7
+read_gb_s_best 501.8
+copy_gb_s_median 447.7
+copy_gb_s_best 449.1

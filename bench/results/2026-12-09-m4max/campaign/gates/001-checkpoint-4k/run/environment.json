@@ -1,0 +1,31 @@
+{
+  "model_sha256": "667b0c1932bc6ffc593ed1d03f895bf2dc8dc6df21db3042284a6f4416b06a29",
+  "token_sha256": "739dd274ff9db7dd02db5f1133f29488846ac3ec1c967ea1c539279b84abab19",
+  "argv": [
+    "java",
+    "--enable-native-access=ALL-UNNAMED",
+    "-Xmx10g",
+    "-cp",
+    "~/Dynamis/AI-extra/split-work/evidence/27-phase1/campaign-2/gates/001-checkpoint-4k/run/example-classes:~/Dynamis/AI-extra/ExpressoInference/target/expresso-inference-0.1.0-SNAPSHOT.jar:~/.cache/expresso-bench/m2/org/dynamisengine/dynamis-gpu-api/2.0.0/dynamis-gpu-api-2.0.0.jar:~/.cache/expresso-bench/m2/org/dynamisengine/dynamis-gpu-metal/2.0.0/dynamis-gpu-metal-2.0.0.jar:~/.cache/expresso-bench/m2/org/dynamisengine/dynamis-ml-kernels-gpu/0.1.1/dynamis-ml-kernels-gpu-0.1.1.jar:~/.cache/expresso-bench/m2/org/dynamisengine/dynamis-gpu-kernels/2.0.0/dynamis-gpu-kernels-2.0.0.jar:~/.cache/expresso-bench/m2/org/dynamisengine/dynamis-ml-kernels-cpu/0.1.1/dynamis-ml-kernels-cpu-0.1.1.jar:~/.cache/expresso-bench/m2/org/dynamisengine/vectrix-core/5.0.0/vectrix-core-5.0.0.jar",
+    "CheckpointRun",
+    "~/actions-runner/fixtures/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+    "~/actions-runner/fixtures/expresso/4k/tokens.csv",
+    "4096",
+    "1",
+    "0",
+    "direct",
+    "~/Dynamis/AI-extra/split-work/evidence/27-phase1/campaign-2/gates/001-checkpoint-4k/run",
+    "1",
+    "0"
+  ],
+  "jar_sha256": "21ff57a741cec532ac20b191a9e001341775284641c1fb74ae4e67654b90545e",
+  "runtime_jars": {
+    "dynamis-gpu-api-2.0.0.jar": "a171eb6af6c7b8b8d55162888cf640b307dcd76667a3d3f617c6c47fad0579cf",
+    "dynamis-gpu-metal-2.0.0.jar": "eb952e29b059b2bb69dbbbab3a6709615ef9f450d2f38aec3b4601e9c58ba379",
+    "dynamis-ml-kernels-gpu-0.1.1.jar": "b27840ace3d37b4ab1d14955f9f124d054ec21f317f7666b2bcb8fd6df40b10e",
+    "dynamis-gpu-kernels-2.0.0.jar": "5b63f61cfaa50b9f08339fc5d1f304c55f7e1fdf7f96374bce9dfb1e03138d09",
+    "dynamis-ml-kernels-cpu-0.1.1.jar": "903f81bd32f7fad0575c89e9ca8adb6d071f4e940c55ed5eaf88238ff613209b",
+    "vectrix-core-5.0.0.jar": "54f61a5167bd03f90ad955745f3364ef4cfb4ebd1327fb9a9ad26e34ca269baa"
+  },
+  "revision": "4a3120230863cdb3e2984954b5327f90129cc2ea"
+}

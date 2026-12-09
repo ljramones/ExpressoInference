@@ -1,0 +1,33 @@
+03:53:25 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/01-A-before-4096 om 'AC Power' powermode=2 ci=0
+03:54:01 exit=0
+03:55:31 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/02-A-measured-32768 om 'AC Power' powermode=2 ci=0
+03:57:35 exit=0
+03:59:05 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/03-B-before-32768 om 'AC Power' powermode=2 ci=0
+04:01:08 exit=0
+04:02:38 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/04-B-measured-32768 om 'AC Power' powermode=2 ci=0
+04:04:42 exit=0
+04:06:12 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/05-B-before-32768 om 'AC Power' powermode=2 ci=0
+04:08:16 exit=0
+04:09:46 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/06-B-measured-32768 om 'AC Power' powermode=2 ci=0
+04:11:50 exit=0
+04:13:20 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/07-A-before-4096 om 'AC Power' powermode=2 ci=0
+04:13:55 exit=0
+04:15:25 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/08-A-measured-32768 om 'AC Power' powermode=2 ci=0
+04:17:30 exit=0
+04:19:00 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/09-A-before-4096 om 'AC Power' powermode=2 ci=0
+04:19:35 exit=0
+04:21:05 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/10-A-measured-32768 om 'AC Power' powermode=2 ci=0
+04:23:10 exit=0
+04:24:40 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/11-B-before-32768 om 'AC Power' powermode=2 ci=0
+04:26:43 exit=0
+04:28:13 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/12-B-measured-32768 om 'AC Power' powermode=2 ci=0
+04:30:17 exit=0
+04:31:47 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/13-B-before-32768 om 'AC Power' powermode=2 ci=0
+04:33:51 exit=0
+04:35:21 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/14-B-measured-32768 om 'AC Power' powermode=2 ci=0
+04:37:25 exit=0
+04:38:55 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/15-A-before-4096 om 'AC Power' powermode=2 ci=0
+04:39:30 exit=0
+04:41:00 start ~/Dynamis/AI-extra/split-work/evidence/27-phase1/order-32k/16-A-measured-32768 om 'AC Power' powermode=2 ci=0
+04:43:05 exit=0
+done

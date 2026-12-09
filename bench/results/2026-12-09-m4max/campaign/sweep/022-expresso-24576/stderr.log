@@ -1,0 +1,20 @@
+Dec 09, 2026 1:48:22 A.M. org.dynamisengine.gpu.api.compute.kit.DeviceProfiles forDevice
+INFO: GPU profile matched=true DeviceFingerprint[backend=METAL, coreCount=40, minSubgroupSize=32, maxSubgroupSize=32, maxGroupThreads=1024, maxGroupSharedBytes=32768, shaderFeatures=[SUBGROUP_BASIC, SUBGROUP_MATRIX_F16, SUBGROUP_ARITHMETIC, ATOMIC_FLOAT32_ADD, SUBGROUP_VOTE, SUBGROUP_SHUFFLE, SUBGROUP_BALLOT, FUSED_FMA]]
+       92.71 real        17.61 user         1.15 sys
+          6985383936  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              663197  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   6  voluntary context switches
+               26957  involuntary context switches
+        504832672002  instructions retired
+         75129798473  cycles elapsed
+         10704066824  peak memory footprint

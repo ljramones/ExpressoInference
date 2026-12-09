@@ -1,0 +1,5 @@
+Running warmup..
+Timing with prompt_tokens=32768, generation_tokens=128, batch_size=1.
+Trial 1:  prompt_tps=528.640, generation_tps=49.649, peak_memory=9.534, total_time=64.572
+Trial 2:  prompt_tps=538.067, generation_tps=49.896, peak_memory=9.534, total_time=63.472
+Averages: prompt_tps=533.353, generation_tps=49.772, peak_memory=9.534

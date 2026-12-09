@@ -1,0 +1,7 @@
+prompt=The largest planet in our solar system is
+greedy_tokens=[50789, 11, 902, 706, 264, 23899, 315, 922]
+greedy_text= Jupiter, which has a diameter of about
+sampled_tokens=[50789, 11, 902, 706, 264, 23899, 315, 922]
+sampled_text= Jupiter, which has a diameter of about
+seed=117
+temperature=0.7
