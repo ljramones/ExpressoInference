@@ -67,7 +67,25 @@ final class MetalGraph implements AutoCloseable {
         return eligibleProjections;
     }
 
-    private record Weight(QuantizedMatrix shape, GpuBuffer data, boolean safeHalf) {}
+    private record Weight(String name, QuantizedMatrix shape, GpuBuffer data, boolean safeHalf) {}
+
+    /**
+     * Phase 2a instrument: receives the FP16 input row of every single-row projection the filter selects (GGUF tensor
+     * name, k halves), after the step's submission completes. It doesn't change any result. Package-private; for
+     * capturing real operands only.
+     */
+    interface ProjectionCapture {
+        boolean wants(String weight);
+        void accept(String weight, byte[] fp16Row);
+    }
+    private ProjectionCapture capture;
+    private record Captured(String weight, GpuReadback row) {}
+    private final List<Captured> captured = new ArrayList<>();
+    void captureProjections(ProjectionCapture capture) { this.capture = capture; }
+    private void captureInput(GpuCommandEncoder e, Weight w, GpuBuffer in, int m) {
+        if (capture == null || m != 1 || !capture.wants(w.name())) return;
+        try (var row = in.slice(0, 2L * w.shape().cols())) { captured.add(new Captured(w.name(), e.download(row))); }
+    }
     private record Layer(GpuBuffer n1, GpuBuffer n2, Weight q, Weight k, Weight v, Weight o, Weight up, Weight gate, Weight down) {}
     long repackNs() { return repackNs; }
     long uploadNs() { return uploadNs; }
@@ -163,7 +181,7 @@ final class MetalGraph implements AutoCloseable {
                 && ReconstructionRange.withinFiniteHalf(packed.matrix(), packed.bytes());
         rangeNs += System.nanoTime() - start;
         if (safeHalf) eligibleProjections++;
-        return new Weight(packed.matrix(),upload(packed.bytes()),safeHalf);
+        return new Weight(name,packed.matrix(),upload(packed.bytes()),safeHalf);
     }
     private static void await(GpuSubmission s) {
         if (!s.await(TIMEOUT)) throw new IllegalStateException("Metal submission timed out");
@@ -174,6 +192,7 @@ final class MetalGraph implements AutoCloseable {
 
     private void project(GpuCommandEncoder e, GpuBuffer in, Weight w, GpuBuffer out, int m, Epilogue ep, GpuBuffer g, GpuBuffer residual, boolean reconstruct) {
         var shape=GemmF16.Shape.ofTransposedB(m,w.shape.rows(),w.shape.cols(),1,0);
+        captureInput(e, w, in, m);
         if (m == BATCH && reconstruct && directPrefill && w != head && w.safeHalf()) {
             unpack.unpackF16(e, w.shape(), w.data(), directScratch);
             dense.encode(e, in, directScratch, out, shape, ep, null, g, residual);
@@ -240,6 +259,8 @@ final class MetalGraph implements AutoCloseable {
     private boolean tryFusedUpGate(GpuCommandEncoder encoder, Layer layer) {
         if (!fusedUpGateAvailable || quant.algorithm(FFN_DECODE, layer.up.shape) != QuantizedGemm.Algorithm.SKINNY) return false;
         try {
+            captureInput(encoder, layer.up, norm, 1);
+            captureInput(encoder, layer.gate, norm, 1);
             quant.encodeFusedQ4kUpGate(encoder, norm, layer.up.shape, layer.up.data, layer.gate.shape, layer.gate.data, gate);
             return true;
         } catch (ComputeException failure) {
@@ -276,6 +297,7 @@ final class MetalGraph implements AutoCloseable {
             }
         }
         var result = new float[outputs.length][];
+        captured.clear();
         try (var e = device.encoder()) {
             boolean profiled = profileDispatches;
             if (profiled) e.profile();
@@ -297,6 +319,7 @@ final class MetalGraph implements AutoCloseable {
             }
             try (var submission = device.queue().submit(e)) {
                 await(submission);
+                for (var c : captured) capture.accept(c.weight(), c.row().bytes());
                 for (int j=0; j<reads.length; j++) {
                     result[j] = new float[VOCAB];
                     ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
