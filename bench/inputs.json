@@ -42,6 +42,8 @@
     "generation_cycles": 2,
     "profile_depths": [4096, 32768],
     "comparison_depths": [4096, 32768],
-    "sustained_runs": 4
+    "sustained_runs": 4,
+    "canary_kernels": ["norm.rms", "rope", "attention.decode.exact#", "attention.combine"],
+    "canary_tolerance": 0.05
   }
 }

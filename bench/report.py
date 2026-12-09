@@ -99,6 +99,36 @@ def revalidate(out, r):
             f"{time.strftime('%H:%M:%S', time.localtime(end))}; the old line-count check tripped on log rotation")
 
 
+def canary(out, runs, suite):
+    """In-run canary: kernels a campaign does not change, compared across runs. Every engine run with a profiled decode
+    cycle is grouped by depth and tier (default or reproducible). Within a group, each canary kernel's GPU time per step
+    is compared with the group's median. A deviation above the suite's canary_tolerance marks the run invalid. It catches
+    a run whose whole GPU ran slow or fast (clocks, contention), which the run's own timings can't show. A group of one
+    run has nothing to compare with; in a group of two, both runs fail when they differ by more than twice the tolerance.
+    Returns {run dir: reason}."""
+    kernels, tolerance = suite.get('canary_kernels', []), suite.get('canary_tolerance', 0.05)
+    groups = {}
+    for r in runs:
+        path = out / r['dir'] / 'dispatch-profile.csv'
+        if not kernels or not path.is_file() or not (s := summary(out, r)):
+            continue
+        times = {row.split(',')[0]: float(row.split(',')[3]) for row in path.read_text().splitlines()[1:]}
+        tier = 'reproducible' if any('dynamisgpu.reproducible=true' in str(c) for c in r.get('command', [])) else 'default'
+        groups.setdefault((s['depth'], tier), []).append((r, times))
+    reasons = {}
+    for members in groups.values():
+        for kernel in kernels:
+            values = [t[kernel] for _, t in members if kernel in t]
+            if len(values) < 2:
+                continue
+            median = statistics.median(values)
+            for r, t in members:
+                if kernel in t and median and abs(t[kernel] / median - 1) > tolerance:
+                    reasons.setdefault(r['dir'], []).append(f"{kernel} {100 * (t[kernel] / median - 1):+.1f}% against the median "
+                                                            f"{median:,.1f} us of {len(values)} runs")
+    return {d: '; '.join(v) for d, v in reasons.items()}
+
+
 def summary(out, r):
     path = out / r['dir'] / 'summary.json'
     return json.loads(path.read_text()) if path.is_file() else None
@@ -141,9 +171,10 @@ def main():
     for r in runs:
         if reason := revalidate(out, r):
             r['revalidated'] = reason
-    valid = [r for r in runs if r['valid'] or r.get('revalidated')]
+    canaries = canary(out, [r for r in runs if r['valid'] or r.get('revalidated')], env.get('suite', {}))
+    valid = [r for r in runs if (r['valid'] or r.get('revalidated')) and r['dir'] not in canaries]
     results = dict(environment=env, gates={}, invalid_runs=[r['dir'] for r in runs if r not in valid],
-                   revalidated={r['dir']: r['revalidated'] for r in runs if r.get('revalidated')})
+                   revalidated={r['dir']: r['revalidated'] for r in runs if r.get('revalidated')}, canary_failures=canaries)
     lines = ['# ExpressoInference benchmark report', '']
     m = env['machine']
     lines += [f"Machine: {m['chip']} ({m['gpu_cores']}-core GPU), {m['memory_bytes'] // 2**30} GiB, macOS {m['macos']} ({m['build']}), "
@@ -153,6 +184,8 @@ def main():
               f"Checkpoint SHA-256 `{env['inputs']['model'][:16]}…`. Started {env['started']}, finished {env.get('finished', '—')}.", '']
     if results['invalid_runs']:
         lines += [f"**Invalid runs (excluded):** {', '.join(results['invalid_runs'])}", '']
+    if canaries:
+        lines += ['**Canary failures (excluded):** ' + '; '.join(f'`{d}`: {why}' for d, why in canaries.items()), '']
     if results['revalidated']:
         lines += ['**Revalidated runs (included):** ' + '; '.join(f'`{d}`: {why}' for d, why in results['revalidated'].items()), '']
 
