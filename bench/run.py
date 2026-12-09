@@ -11,7 +11,9 @@ It re-executes itself under caffeinate and the shared GPU lock, then:
 Sections: gates, bandwidth, sweep, repeats, profile, llama.cpp, mlx, sustained (default: all).
 Runs are refused unless the Mac is on AC power in High Power mode. A run is marked invalid if the Mac slept or a
 GitHub Actions job on this Mac overlapped it or its idle (runner logs under EXPRESSO_RUNNER_DIAG, default
-~/actions-runner/*/_diag).
+~/actions-runner/*/_diag). Every timed engine run ends with one profiled decode cycle: the report's canary marks a run
+invalid when a canary kernel's GPU time per step deviates from the median of its depth and tier by more than the
+suite's canary_tolerance (inputs.json).
 Environment: EXPRESSO_GGUF (checkpoint path), EXPRESSO_FIXTURES (reference fixtures; default
 ~/actions-runner/fixtures/expresso), EXPRESSO_BENCH_HOME (caches; default ~/.cache/expresso-bench),
 EXPRESSO_BENCH_SUITE (JSON overriding bench/inputs.json "suite" keys, for trial runs; recorded in environment.json).
@@ -291,12 +293,12 @@ def main():
         # Alternate ascending and descending passes so slow drift (thermal, background load) does not tilt the curve.
         for p in range(SUITE.get('sweep_passes', 1)):
             for depth in (SUITE['sweep_depths'] if p % 2 == 0 else SUITE['sweep_depths'][::-1]):
-                runner.run('sweep', f'expresso-{depth}', bench_run(engine, model, depth, SUITE['decode_cycles'], SUITE['generation_cycles']))
+                runner.run('sweep', f'expresso-{depth}', bench_run(engine, model, depth, SUITE['decode_cycles'], SUITE['generation_cycles'], profile=True))
 
     if 'repeats' in sections:
         for _ in range(SUITE['repeats'] - 1):
             for depth in SUITE['repeat_depths']:
-                runner.run('repeats', f'expresso-{depth}', bench_run(engine, model, depth, SUITE['decode_cycles'], SUITE['generation_cycles']))
+                runner.run('repeats', f'expresso-{depth}', bench_run(engine, model, depth, SUITE['decode_cycles'], SUITE['generation_cycles'], profile=True))
 
     if 'profile' in sections:
         for depth in SUITE['profile_depths']:
@@ -324,7 +326,7 @@ def main():
         # Back to back with no idle: the steady thermal state under continuous load.
         for depth in SUITE['comparison_depths']:
             for i in range(SUITE['sustained_runs']):
-                runner.run('sustained', f'expresso-{depth}', bench_run(engine, model, depth, SUITE['decode_cycles'], 0), cooled=i == 0)
+                runner.run('sustained', f'expresso-{depth}', bench_run(engine, model, depth, SUITE['decode_cycles'], 0, profile=True), cooled=i == 0)
         if 'llama.cpp' in sections:
             runner.run('sustained', 'llama.cpp-decode', [bench, '-m', model, '-p', '0', '-n', SUITE['decode_tokens'], '-d', depths,
                        '-r', '5', '-fa', 'on', '-o', 'json'])
