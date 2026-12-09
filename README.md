@@ -4,6 +4,14 @@ ExpressoInference is a standalone Java 25 inference engine. It runs the Llama 3.
 
 The engine has no dependency on the NNJava framework, its training stack or NNJavaBridge. Applications that build or train models with NNJava can use the optional [NNJavaBridge](https://github.com/ljramones/NNJavaBridge) adapter. This repository was split out of NNJava; [docs/provenance.md](docs/provenance.md) records the source commit and history, and [docs/migration.md](docs/migration.md) lists the changes for callers of the former `nnjava-gguf-metal` module.
 
+## Requirements
+
+- **macOS 15 or later.** This is a minimum, not a recommendation. macOS 15 is the first release in which Metal's compiler lets floating-point contraction be switched off, and the engine's bit-exact, reproducible results depend on that: kernels compile in safe math mode with `fp contract(off)`. Older macOS is not supported, and there is no degraded mode.
+  - **In 0.1.0** the device requirement below already implies this, because M4 Max Macs shipped with macOS 15 and can't run an earlier release.
+  - **Later releases** that accept other Apple Silicon refuse to start below macOS 15.
+- **Apple M4 Max** (40-core GPU), checked when a model opens.
+- **JDK 25**, run with `--enable-native-access=ALL-UNNAMED`.
+
 ## Coordinates
 
 | Artifact | Coordinate |
