@@ -1,0 +1,46 @@
+{
+  "model": {
+    "name": "Llama 3.1 8B Instruct Q4_K_M (GGUF)",
+    "sha256": "667b0c1932bc6ffc593ed1d03f895bf2dc8dc6df21db3042284a6f4416b06a29",
+    "bytes": 4920738944,
+    "download": [
+      "curl -L -o Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf https://registry.ollama.ai/v2/library/llama3.1/blobs/sha256:667b0c1932bc6ffc593ed1d03f895bf2dc8dc6df21db3042284a6f4416b06a29",
+      "or: ollama pull llama3.1:8b, then use ~/.ollama/models/blobs/sha256-667b0c1932bc6ffc593ed1d03f895bf2dc8dc6df21db3042284a6f4416b06a29"
+    ],
+    "license": "Llama 3.1 Community License. The weights are not redistributed by this repository."
+  },
+  "tokens": {
+    "4k": {"file": "bench/fixtures/tokens-4k.csv", "sha256": "739dd274ff9db7dd02db5f1133f29488846ac3ec1c967ea1c539279b84abab19"},
+    "32k": {"file": "bench/fixtures/tokens-32k.csv", "sha256": "d06c91e17fb9ed318b48cb02339eae7c344c9273afd6d992cf533e4ea6ad8ed4"}
+  },
+  "llama_cpp": "oracle/llama-cpp.json",
+  "mlx": {
+    "python": "python3",
+    "requirements": ["mlx==0.32.5", "mlx-lm==0.32.2"],
+    "model": "mlx-community/Meta-Llama-3.1-8B-Instruct-4bit",
+    "revision": "241a666dad6cb93c8ff213d39a7f34a36bf26db4",
+    "weight_bytes_per_token": 4222000000,
+    "note": "MLX's affine 4-bit format (groups of 64) reads about 8.6% fewer bytes per token than Q4_K_M; floor fractions normalize for it."
+  },
+  "machine": {
+    "require_power_mode": 2,
+    "note": "pmset powermode 2 is High Power. Runs must be on AC, in High Power mode, with sleep prevented and the GPU lock held."
+  },
+  "engine": {
+    "kv_bytes_per_token": 131072,
+    "note": "Weight bytes per token are computed from the GGUF tensor inventory (all tensors except the gathered embedding)."
+  },
+  "suite": {
+    "cooldown_seconds": 90,
+    "sweep_depths": [1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 28672, 31872, 32768],
+    "repeat_depths": [4096, 32768],
+    "repeats": 3,
+    "prefill_precision": "direct",
+    "decode_tokens": 128,
+    "decode_cycles": 4,
+    "generation_cycles": 2,
+    "profile_depths": [4096, 32768],
+    "comparison_depths": [4096, 32768],
+    "sustained_runs": 4
+  }
+}

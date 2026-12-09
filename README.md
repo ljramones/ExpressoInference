@@ -88,6 +88,14 @@ The original checkpoint sequence passed all nine frozen native logit checks in b
 
 The production artifact contains the model, GPU graph, GGUF reader, range checker and tokenizer. The graph and reader were extracted from the previously verified real-checkpoint harness; profiling, frozen inputs and experimental server code stay outside the jar. The engine has no NNJava or training dependency. Performance figures are specific to the measured 40-core M4 Max.
 
+## Public benchmarks
+
+`python3 bench/run.py OUTPUT` regenerates the published tables (engine by depth, llama.cpp and MLX on the same machine, per-kernel floors, the accuracy gates) from SHA-256-pinned inputs, with the llama.cpp oracle built from a pinned source commit. See [bench/README.md](bench/README.md).
+
+## Observability
+
+`LlamaModel.lastStep()` reports the most recent step's rows, wall time and GPU time (from the device's timestamps), and, while `profileDispatches(true)` is on, each dispatch's GPU time. `kvUsage()` reports the shared KV pool's pages in use and its high-water mark. `Session.lastGeneration()` reports the last `generate` call's time to first token and inter-token gaps. None of them changes a result.
+
 ## Hardware comparison through the packaged API
 
 `examples/CheckpointRun.java` is an ordinary consumer of the installed public API. `scripts/checkpoint.py` compiles that consumer against the packaged JAR, checks the model SHA-256, and runs it under the inherited hardware benchmark lock. It records load and first-token timings, warm-file prompt ingestion, 128 advancing outputs, and greedy/seeded generation with EOS and stop checks. It verifies all frozen reference checks before timing, repeats sampling on the same seed, and checks that a foreign thread cannot acquire an idle session or advance or close the owner’s active model or session. It checks close, reuse and prefix truncation. The timed trajectories retain the same occupied 4K or 32K position between runs.
