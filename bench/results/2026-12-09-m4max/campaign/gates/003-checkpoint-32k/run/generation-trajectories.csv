@@ -1,0 +1,2 @@
+cycle,seed,temperature,start_depth,tokens,ended_eog,wall_ns,first_select_ns,first_complete_step_ns,start_offset_ns,end_offset_ns
+1,17000,0.7,32768,128,false,3431458417,2178250,28247000,431375,3431889792

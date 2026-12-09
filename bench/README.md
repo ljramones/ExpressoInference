@@ -32,7 +32,7 @@ A full run takes about three and a half hours on the 40-core M4 Max. `--sections
 ## Measurement rules
 
 - **Power:** runs are refused unless the Mac is on AC in High Power mode (`pmset` `powermode 2`). Each run records the power source, power mode and thermal state before and after.
-- **Validity:** a run is invalid if it exits non-zero, if the Mac slept, or if it left AC or High Power. Invalid runs are listed in the report and excluded from every table.
+- **Validity:** a run is invalid if it exits non-zero, if the Mac slept, if it left AC or High Power, or if a GitHub Actions job on this Mac overlapped the run or its idle. That last check reads the runners' `_diag/Worker_*-utc.log` files, because the GPU lock keeps CI off the GPU but not off the CPU. Invalid runs are listed in the report and excluded from every table.
 - **Cool-down:** cooled runs idle 90 s first; this laptop throttles its GPU by 10–15% within minutes of sustained load. Sustained runs follow each other with no idle, and the report takes their last two.
 - **Warm-up:** `BenchRun` compiles the prefill and decode pipelines in an untimed warm-up, as `llama-bench` and `mlx_lm.benchmark` also do: a short prompt before the timed prompt, and one full decode cycle before the timed cycles, which also lets the GPU clock ramp up after the cool-down.
 - **Sweep passes:** the depth sweep runs twice, ascending then descending, and the report takes the median per depth. A single run per depth showed transient dips of up to 4%.

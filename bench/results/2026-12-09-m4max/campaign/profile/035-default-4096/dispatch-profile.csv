@@ -1,0 +1,10 @@
+label,dispatches,total_ns,per_step_us
+attention.combine,4096,42913053,335.258
+attention.decode.exact#,4096,314321492,2455.637
+kv.write,4096,18030669,140.865
+norm.rms,8320,135726823,1060.366
+qgemm.skinny,8320,389763540,3045.028
+qgemm.skinny.q#k.down,4096,373750692,2919.927
+qgemm.skinny.q#k.fused-up-gate,4096,571446923,4464.429
+qgemm.skinny.q#k.kv,8192,120722817,943.147
+rope,8192,31274628,244.333

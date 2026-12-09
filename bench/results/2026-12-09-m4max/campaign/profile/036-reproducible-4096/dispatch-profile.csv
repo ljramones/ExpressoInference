@@ -1,0 +1,7 @@
+label,dispatches,total_ns,per_step_us
+attention.combine,1024,11392658,356.021
+attention.decode,1024,87686514,2740.204
+kv.write,1024,4474696,139.834
+norm.rms,2080,29298144,915.567
+qgemm.tiled,7200,7639338838,238729.339
+rope,2048,8955210,279.850

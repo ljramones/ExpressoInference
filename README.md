@@ -104,6 +104,8 @@ The production artifact contains the model, GPU graph, GGUF reader, range checke
 
 `python3 bench/run.py OUTPUT` regenerates the published tables (engine by depth, llama.cpp and MLX on the same machine, per-kernel floors, the accuracy gates) from SHA-256-pinned inputs, with the llama.cpp oracle built from a pinned source commit. See [bench/README.md](bench/README.md).
 
+The first baseline, recorded on an M4 Max on 2026-12-09, is in [bench/results/2026-12-09-m4max](bench/results/2026-12-09-m4max/README.md). It measured decode at 61.5 tok/s at 4K and 38.0 tok/s at 32K, against 78.4 and 47.3 for llama.cpp and 88.9 and 49.8 for MLX.
+
 ## Observability
 
 `LlamaModel.lastStep()` reports the most recent step's rows, wall time and GPU time (from the device's timestamps), and, while `profileDispatches(true)` is on, each dispatch's GPU time. `kvUsage()` reports the shared KV pool's pages in use and its high-water mark. `Session.lastGeneration()` reports the last `generate` call's time to first token and inter-token gaps. None of them changes a result.

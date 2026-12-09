@@ -1,0 +1,1 @@
+2660 encode and 5320 decode comparisons, 128256 token pieces in both modes, EOG [128001, 128008, 128009]; oracle output identical to the frozen receipt
