@@ -57,6 +57,18 @@ EXPRESSO_CP="target/expresso-inference-0.1.0-SNAPSHOT.jar:$(cat target/runtime-c
 java --enable-native-access=ALL-UNNAMED -cp "$EXPRESSO_CP" examples/Generate.java "$GGUF" "The largest planet is"
 ```
 
+## Releasing
+
+Releases are GitHub Maven bundles, like the runtime. In the release commit, set the version in `pom.xml` (the script refuses a `-SNAPSHOT`) and `project.build.outputTimestamp` to the release date. Then build against the verified runtime bundles in an isolated repository:
+
+```sh
+M2=$(mktemp -d)
+MAVEN_REPOSITORY="$M2" .github/scripts/install-bundles.sh
+scripts/package-release.sh -Dmaven.repo.local="$M2"
+```
+
+The script runs `mvn clean deploy` to a file repository in `target/release/repository` (further arguments go to Maven) and writes `target/release/expresso-inference-<version>-maven.zip`. The zip holds that repository (JAR, sources JAR, POM), `README.txt` listing the runtime bundles and their SHA-256, and `install.sh`. `target/release/SHA256SUMS` lists the zip and the JAR. The build is reproducible: two builds from one commit give identical assets, so run it twice in separate clones and compare `SHA256SUMS` before uploading. Consumers install the zip by its SHA-256, as `.github/scripts/install-bundles.sh` installs the runtime.
+
 ## Model and session contract
 
 `LlamaModel.open(path, capacity)` selects the packed-weight route. RoPE frequency factors, matrix dimensions, file type, tokenizer family, tensor count and expected quantized matrices are validated before opening Metal. Repacking preserves the original GGML codes and block parameters. The GGUF is memory-mapped and embeddings are dequantized on demand. The file backing the model must remain immutable for the model's lifetime.
