@@ -46,6 +46,7 @@ Our decode also returns a full FP32 logit row to the host on every step. At 32K,
 
 - **One checkpoint:** the engine accepts only the Llama 3.1 8B Instruct Q4_K_M mapping. Other files are refused at open.
 - **One GPU:** the adapter must be named "Apple M4 Max". Other Apple Silicon is refused until the general-model phase of the roadmap.
+- **macOS 15 or later** is required, the first release where Metal's floating-point contraction can be switched off. M4 Max Macs ship with it. Later releases refuse to start on older macOS; there is no degraded mode.
 - **KV capacity:** 131,072 KV tokens in total, across all sessions of a model.
 - **Sampling:** sampling runs on the host, and each step copies the logits back to it.
 - **Determinism:** outputs are deterministic on this device for a given call sequence. Batch invariance across packed row counts is not yet guaranteed.
