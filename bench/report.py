@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 import statistics
 import struct
+import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'scripts'))
@@ -74,6 +76,29 @@ def records(out):
     return [json.loads(line) for line in (out / 'runs.jsonl').read_text().splitlines()]
 
 
+def revalidate(out, r):
+    """A run flagged before sleep checks were timestamped (no sleep_events field): re-check its own time window.
+
+    The old check compared counts of power-log lines, which also changes when the log rotates. Returns the reason the
+    run is valid after all, or None."""
+    p = r.get('power_after') or {}
+    if r['valid'] or 'sleep_events' in r or r['exit'] != 0 or not p.get('on_ac') or p.get('powermode') != 2:
+        return None
+    end = (out / r['dir'] / 'stderr.log').stat().st_mtime
+    start = end - r['seconds'] - 5
+    log = subprocess.run(['pmset', '-g', 'log'], capture_output=True, text=True).stdout.splitlines()
+    for line in log:
+        if ' Sleep  ' in line or 'Wake  ' in line:
+            try:
+                stamp = time.mktime(time.strptime(line[:25], '%Y-%m-%d %H:%M:%S %z'))
+            except ValueError:
+                continue
+            if start <= stamp <= end:
+                return None
+    return (f"no sleep or wake entry in the power log between {time.strftime('%H:%M:%S', time.localtime(start))} and "
+            f"{time.strftime('%H:%M:%S', time.localtime(end))}; the old line-count check tripped on log rotation")
+
+
 def summary(out, r):
     path = out / r['dir'] / 'summary.json'
     return json.loads(path.read_text()) if path.is_file() else None
@@ -113,8 +138,12 @@ def main():
     out = a.out.resolve()
     env = json.loads((out / 'environment.json').read_text())
     runs = [r for r in records(out)]
-    valid = [r for r in runs if r['valid']]
-    results = dict(environment=env, gates={}, invalid_runs=[r['dir'] for r in runs if not r['valid']])
+    for r in runs:
+        if reason := revalidate(out, r):
+            r['revalidated'] = reason
+    valid = [r for r in runs if r['valid'] or r.get('revalidated')]
+    results = dict(environment=env, gates={}, invalid_runs=[r['dir'] for r in runs if r not in valid],
+                   revalidated={r['dir']: r['revalidated'] for r in runs if r.get('revalidated')})
     lines = ['# ExpressoInference benchmark report', '']
     m = env['machine']
     lines += [f"Machine: {m['chip']} ({m['gpu_cores']}-core GPU), {m['memory_bytes'] // 2**30} GiB, macOS {m['macos']} ({m['build']}), "
@@ -124,6 +153,8 @@ def main():
               f"Checkpoint SHA-256 `{env['inputs']['model'][:16]}…`. Started {env['started']}, finished {env.get('finished', '—')}.", '']
     if results['invalid_runs']:
         lines += [f"**Invalid runs (excluded):** {', '.join(results['invalid_runs'])}", '']
+    if results['revalidated']:
+        lines += ['**Revalidated runs (included):** ' + '; '.join(f'`{d}`: {why}' for d, why in results['revalidated'].items()), '']
 
     # Bandwidth and floors
     bw = None

@@ -14,8 +14,8 @@ import java.util.TreeMap;
 import org.dynamisengine.nn.inference.llama31metal.LlamaModel;
 
 /**
- * One benchmark run at one depth through the public API, in a fresh JVM: load, an untimed warm-up (one prompt and a
- * few decode steps at this depth), prompt processing from an empty context, teacher-forced decode cycles from the
+ * One benchmark run at one depth through the public API, in a fresh JVM: load, an untimed warm-up (a short prompt
+ * before the timed prompt, and one full decode cycle at this depth after it), prompt processing from an empty context, teacher-forced decode cycles from the
  * resident prefix, sampled generation cycles, and optionally one profiled decode cycle. Writes summary.json, steps.csv, generation.csv, logits at the probe positions and, when
  * profiled, dispatch-profile.csv. PRECISION is packed (the API default) or direct (FP16-reconstructed 512-row prefill,
  * as the accuracy gates use); it changes prompt processing only. Usage:
@@ -60,9 +60,11 @@ public final class BenchRun {
                 summary.put("prompt", Map.of("tokens", depth, "wall_ms", ms(prefillNs), "tok_s", depth * 1e9 / prefillNs));
                 var probes = new TreeMap<Integer, String>();
                 probes.put(depth - 1, dump(out, depth - 1, last));
-                // Untimed decode warm-up at this depth: the decode kernel depends on the key count.
+                // Untimed decode warm-up at this depth: one full cycle, which compiles the decode kernel for this key
+                // count and lets the GPU clock ramp up after the cool-down (an 8-token warm-up left the first timed
+                // cycle up to 7% slow at shallow depths).
                 long warmingDecode = System.nanoTime();
-                for (int i = 0; i < Math.min(decode, 8); i++) session.decode(ids[depth + i]);
+                for (int i = 0; i < decode; i++) session.decode(ids[depth + i]);
                 summary.put("warmup_ms", ms(System.nanoTime() - warmingDecode + (start - warming)));
 
                 try (var steps = Files.newBufferedWriter(out.resolve("steps.csv"))) {

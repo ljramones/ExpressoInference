@@ -14,7 +14,7 @@ It re-executes itself under `caffeinate` and the shared GPU lock (`scripts/with-
 4. runs the sections in order (each run is a fresh process, logged in `runs.jsonl`);
 5. writes `report.md` and `results.json` with `bench/report.py`.
 
-A full run takes about two and a half hours on the 40-core M4 Max. `--sections` picks a subset; `EXPRESSO_BENCH_SUITE` overrides keys of `inputs.json`'s `suite` for trial runs and is recorded in `environment.json`.
+A full run takes about three and a half hours on the 40-core M4 Max. `--sections` picks a subset; `EXPRESSO_BENCH_SUITE` overrides keys of `inputs.json`'s `suite` for trial runs and is recorded in `environment.json`.
 
 ## Sections
 
@@ -34,7 +34,8 @@ A full run takes about two and a half hours on the 40-core M4 Max. `--sections` 
 - **Power:** runs are refused unless the Mac is on AC in High Power mode (`pmset` `powermode 2`). Each run records the power source, power mode and thermal state before and after.
 - **Validity:** a run is invalid if it exits non-zero, if the Mac slept, or if it left AC or High Power. Invalid runs are listed in the report and excluded from every table.
 - **Cool-down:** cooled runs idle 90 s first; this laptop throttles its GPU by 10–15% within minutes of sustained load. Sustained runs follow each other with no idle, and the report takes their last two.
-- **Warm-up:** `BenchRun` compiles the prefill and decode pipelines in an untimed warm-up before the timed prompt and decode, as `llama-bench` and `mlx_lm.benchmark` also do.
+- **Warm-up:** `BenchRun` compiles the prefill and decode pipelines in an untimed warm-up, as `llama-bench` and `mlx_lm.benchmark` also do: a short prompt before the timed prompt, and one full decode cycle before the timed cycles, which also lets the GPU clock ramp up after the cool-down.
+- **Sweep passes:** the depth sweep runs twice, ascending then descending, and the report takes the median per depth. A single run per depth showed transient dips of up to 4%.
 - **Host logits:** engine decode returns a full FP32 logit row to the host every step; `llama-bench` and MLX do not.
 - **Prefill precision:** the engine runs with FP16-reconstructed 512-row prefill (`direct`, `inputs.json` `prefill_precision`), as the accuracy gates do. The API default, packed prefill, is about 2.4× slower at prompt processing; decode speed is the same.
 
