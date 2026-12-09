@@ -33,6 +33,7 @@
   "suite": {
     "cooldown_seconds": 90,
     "sweep_depths": [1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 28672, 31872, 32768],
+    "sweep_passes": 2,
     "repeat_depths": [4096, 32768],
     "repeats": 3,
     "prefill_precision": "direct",

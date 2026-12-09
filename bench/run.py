@@ -57,8 +57,19 @@ def power_state():
                 powermode=int(mode.group(1)) if mode else None)
 
 
-def sleep_events():
-    return sum(1 for line in cmd('pmset', '-g', 'log').splitlines() if ' Sleep  ' in line or 'Wake  ' in line)
+def sleep_events_since(epoch):
+    """Sleep and wake entries in the power log stamped at or after epoch (the log rotates, so counting lines is unsafe)."""
+    events = []
+    for line in cmd('pmset', '-g', 'log').splitlines():
+        if ' Sleep  ' not in line and 'Wake  ' not in line:
+            continue
+        try:
+            stamp = time.mktime(time.strptime(line[:25], '%Y-%m-%d %H:%M:%S %z'))
+        except ValueError:
+            continue
+        if stamp >= epoch - 1:
+            events.append(line.strip()[:120])
+    return events
 
 
 def machine():
@@ -172,17 +183,19 @@ class Runner:
         if cooled:
             time.sleep(SUITE['cooldown_seconds'])
         require_ready(str(run_dir))
-        before, start = sleep_events(), time.time()
+        start = time.time()
         command = [str(c).replace('{dir}', str(run_dir)) for c in command]
         with (run_dir / 'stdout.log').open('w') as so, (run_dir / 'stderr.log').open('w') as se:
             code = subprocess.run(['/usr/bin/time', '-l', *command], cwd=cwd, stdout=so, stderr=se,
                                   env=dict(os.environ, **(env or {})), pass_fds=(self.lock_fd,)).returncode
         footprint = re.search(r'(\d+)\s+peak memory footprint', (run_dir / 'stderr.log').read_text())
         power = power_state()
+        slept = sleep_events_since(start)
         record = dict(section=section, name=name, dir=str(run_dir.relative_to(self.out)), exit=code, cooled=cooled,
+                      started=time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(start)), sleep_events=slept,
                       seconds=round(time.time() - start, 1), peak_footprint_bytes=int(footprint.group(1)) if footprint else None,
                       power_after=power, thermal_after=cmd('pmset', '-g', 'therm'),
-                      valid=code == 0 and sleep_events() == before and power['on_ac'] and power['powermode'] == 2,
+                      valid=code == 0 and not slept and power['on_ac'] and power['powermode'] == 2,
                       command=command)
         self.records.write(json.dumps(record) + '\n')
         self.records.flush()
@@ -254,8 +267,10 @@ def main():
         runner.run('bandwidth', 'stream', [mlx['python'], HERE / 'bandwidth.py'])
 
     if 'sweep' in sections:
-        for depth in SUITE['sweep_depths']:
-            runner.run('sweep', f'expresso-{depth}', bench_run(engine, model, depth, SUITE['decode_cycles'], SUITE['generation_cycles']))
+        # Alternate ascending and descending passes so slow drift (thermal, background load) does not tilt the curve.
+        for p in range(SUITE.get('sweep_passes', 1)):
+            for depth in (SUITE['sweep_depths'] if p % 2 == 0 else SUITE['sweep_depths'][::-1]):
+                runner.run('sweep', f'expresso-{depth}', bench_run(engine, model, depth, SUITE['decode_cycles'], SUITE['generation_cycles']))
 
     if 'repeats' in sections:
         for _ in range(SUITE['repeats'] - 1):
