@@ -9,12 +9,16 @@ It re-executes itself under caffeinate and the shared GPU lock, then:
   3. runs the sections in order, each run in a fresh process, with a 90 s idle before every cooled run;
   4. writes report.md and results.json (bench/report.py).
 Sections: gates, bandwidth, sweep, repeats, profile, llama.cpp, mlx, sustained (default: all).
-Runs are refused unless the Mac is on AC power in High Power mode; a run during which the Mac slept is marked invalid.
+Runs are refused unless the Mac is on AC power in High Power mode. A run is marked invalid if the Mac slept or a
+GitHub Actions job on this Mac overlapped it or its idle (runner logs under EXPRESSO_RUNNER_DIAG, default
+~/actions-runner/*/_diag).
 Environment: EXPRESSO_GGUF (checkpoint path), EXPRESSO_FIXTURES (reference fixtures; default
 ~/actions-runner/fixtures/expresso), EXPRESSO_BENCH_HOME (caches; default ~/.cache/expresso-bench),
 EXPRESSO_BENCH_SUITE (JSON overriding bench/inputs.json "suite" keys, for trial runs; recorded in environment.json).
 """
 import argparse
+import calendar
+import glob
 import hashlib
 import json
 import os
@@ -33,6 +37,7 @@ SUITE = dict(INPUTS['suite'], **json.loads(os.environ.get('EXPRESSO_BENCH_SUITE'
 SECTIONS = ['gates', 'bandwidth', 'sweep', 'repeats', 'profile', 'llama.cpp', 'mlx', 'sustained']
 BENCH_HOME = Path(os.environ.get('EXPRESSO_BENCH_HOME') or Path.home() / '.cache/expresso-bench')
 FIXTURES = Path(os.environ.get('EXPRESSO_FIXTURES') or Path.home() / 'actions-runner/fixtures/expresso')
+RUNNER_DIAG = os.environ.get('EXPRESSO_RUNNER_DIAG') or str(Path.home() / 'actions-runner/*/_diag')
 
 
 def sha(path):
@@ -70,6 +75,20 @@ def sleep_events_since(epoch):
         if stamp >= epoch - 1:
             events.append(line.strip()[:120])
     return events
+
+
+def ci_jobs_between(start, end):
+    """GitHub Actions jobs on this Mac that overlapped [start, end]: each job writes Worker_<UTC start>.log in its
+    runner's _diag directory and keeps writing it until the job ends. The GPU lock keeps CI off the GPU, not the CPU."""
+    jobs = []
+    for log_file in glob.glob(os.path.join(RUNNER_DIAG, 'Worker_*-utc.log')):
+        stamp = re.search(r'Worker_(\d{8}-\d{6})-utc\.log$', log_file)
+        if not stamp:
+            continue
+        began = calendar.timegm(time.strptime(stamp.group(1), '%Y%m%d-%H%M%S'))
+        if began <= end and os.path.getmtime(log_file) >= start:
+            jobs.append(os.path.relpath(log_file, Path.home()))
+    return sorted(jobs)
 
 
 def machine():
@@ -180,6 +199,7 @@ class Runner:
         self.count += 1
         run_dir = self.out / section / f'{self.count:03d}-{name}'
         run_dir.mkdir(parents=True)
+        window = time.time()  # CI work during the idle heats the chip too
         if cooled:
             time.sleep(SUITE['cooldown_seconds'])
         require_ready(str(run_dir))
@@ -191,11 +211,12 @@ class Runner:
         footprint = re.search(r'(\d+)\s+peak memory footprint', (run_dir / 'stderr.log').read_text())
         power = power_state()
         slept = sleep_events_since(start)
+        ci = ci_jobs_between(window, time.time())
         record = dict(section=section, name=name, dir=str(run_dir.relative_to(self.out)), exit=code, cooled=cooled,
-                      started=time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(start)), sleep_events=slept,
+                      started=time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(start)), sleep_events=slept, ci_jobs=ci,
                       seconds=round(time.time() - start, 1), peak_footprint_bytes=int(footprint.group(1)) if footprint else None,
                       power_after=power, thermal_after=cmd('pmset', '-g', 'therm'),
-                      valid=code == 0 and not slept and power['on_ac'] and power['powermode'] == 2,
+                      valid=code == 0 and not slept and not ci and power['on_ac'] and power['powermode'] == 2,
                       command=command)
         self.records.write(json.dumps(record) + '\n')
         self.records.flush()
