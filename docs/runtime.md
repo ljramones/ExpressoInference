@@ -2,7 +2,7 @@
 
 | Artifact | Version | Source |
 |---|---|---|
-| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | 0.1.0 | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.1.0` (bundle SHA-256 `26b875bd874cd869…`) |
+| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | 0.1.1 | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.1.1` (bundle SHA-256 `3db3de0728476adc…`) |
 | `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | 2.0.0 | DynamisGPU GitHub release `v2.0.0` (bundle SHA-256 `d067e34a94709a59…`) |
 | `org.dynamisengine:vectrix-core` | 5.0.0 | Vectrix GitHub release `v5.0.0` (bundle SHA-256 `b68f1539d3c6d378…`) |
 
@@ -35,6 +35,8 @@ Paired timing (campaign 4): same machine and protocol as below, four ABBA pairs 
 - all nine 4K positions pass the llama.cpp gates and are byte-identical to the qualified engine capture.
 
 None of these releases changes a class or shader the engine uses relative to the alpha builds qualified above.
+
+**DynamisMLKernels 0.1.1 (2026-12-08).** The only change is `AttentionF16`'s routing: the exact 256-key paged decode, byte-equal to the generic decode, now applies at every depth with 256-key ranges (4,097 to 262,144 keys), not only at the benchmarked depths. The 4K and 32K gate depths already used it, so their outputs are unchanged; other depths decode faster with the same results.
 
 ## DynamisGPU 1.17.1 (previous runtime)
 
