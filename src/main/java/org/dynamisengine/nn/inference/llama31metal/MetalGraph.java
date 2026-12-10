@@ -25,6 +25,12 @@ final class MetalGraph implements AutoCloseable {
      * {@link AttentionF16}. Larger passes always use AttentionF16.
      */
     static final String ATTENTION_PROPERTY = "expresso.attention";
+    /**
+     * Phase 2a W3 opt-in: {@code -Dexpresso.prefill=c25} runs contract v2's C2.5 default-mode prefill attention
+     * ({@link PrefillAttention}, MLX's kernel adapted) for every pass of more than {@value #C24_ROWS} rows; {@code f16}
+     * (the default) keeps {@link AttentionF16}.
+     */
+    static final String PREFILL_PROPERTY = "expresso.prefill";
     static final int C24_ROWS = 16;
     /** Error-report slots per layer of a single-row step: two RoPE dispatches and the KV write. */
     private static final int ERROR_SLOTS_PER_LAYER = 3;
@@ -36,6 +42,7 @@ final class MetalGraph implements AutoCloseable {
     private final QuantizedGemm quant, headGemm;
     private final AttentionF16 attention;
     private final DecodeAttention decodeAttention;
+    private final PrefillAttention prefillAttention;
     private GpuBuffer decodePartials;
     private final PagedKvCache cache;
     private final Rope.Table ropeTable;
@@ -127,6 +134,7 @@ final class MetalGraph implements AutoCloseable {
         headGemm = QuantizedGemm.create(device, GemmF16.Input.FP16, Precision.FP32);
         attention = AttentionF16.create(device, Precision.FP16);
         decodeAttention = decodeAttention(device);
+        prefillAttention = prefillAttention(device);
         cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(capacity, PAGE)));
         float[] factors = file.floats("rope_freqs.weight");
         if (factors.length != HD / 2) throw new IllegalArgumentException("RoPE factor count");
@@ -172,6 +180,22 @@ final class MetalGraph implements AutoCloseable {
         }
         return c24;
     }
+
+    /** C2.5's default-mode prefill attention when {@value #PREFILL_PROPERTY} opts in, else null. */
+    private static PrefillAttention prefillAttention(GpuDevice device) {
+        String mode = System.getProperty(PREFILL_PROPERTY, "f16");
+        if (mode.equals("f16")) return null;
+        if (!mode.equals("c25")) throw new IllegalArgumentException(PREFILL_PROPERTY + " must be f16 or c25: " + mode);
+        var c25 = PrefillAttention.create(device);
+        if (!c25.supported()) {
+            c25.close();
+            throw new UnsupportedOperationException("C2.5 prefill attention is not supported on " + device.adapter().name());
+        }
+        return c25;
+    }
+
+    /** The prefill attention in use for passes of more than 16 rows: "c25" or "f16". */
+    String prefillMode() { return prefillAttention != null ? "c25" : "f16"; }
 
     /** The decode attention in use for passes of at most 16 rows: "c24" or "f16". */
     String attentionMode() { return decodeAttention != null ? "c24" : "f16"; }
@@ -285,6 +309,16 @@ final class MetalGraph implements AutoCloseable {
             }
             return;
         }
+        if (prefillAttention != null && m > C24_ROWS) {
+            var headView=StridedView.of(0,new long[]{H,m,HD},new long[]{HD,D,1});
+            var headDest=StridedView.of(0,new long[]{H,m,HD},new long[]{(long)m*HD,HD,1});
+            cast.cast(e,Cast.Type.FP16,Cast.Type.FP16,queryRows,headView,heads,headDest);
+            prefillAttention.encode(e,heads,cache,i,seq,attnOutput,H,m,0,scale);
+            var tokenView=StridedView.of(0,new long[]{m,H,HD},new long[]{HD,(long)m*HD,1});
+            var tokenDest=StridedView.of(0,new long[]{m,H,HD},new long[]{D,HD,1});
+            cast.cast(e,Cast.Type.FP16,Cast.Type.FP16,attnOutput,tokenView,outputRows,tokenDest);
+            return;
+        }
         var shape=new AttentionF16.Shape(H,m,start+m,HD,scale,true,KV,start+m);
         if (m==1) {
             attention.encode(e,queryRows,cache,i,seq,outputRows,shape);
@@ -383,6 +417,7 @@ final class MetalGraph implements AutoCloseable {
         if (dense != null) dense.close();
         if (unpack != null) unpack.close();
         if (decodeAttention != null) decodeAttention.close();
+        if (prefillAttention != null) prefillAttention.close();
         cache.close(); attention.close(); quant.close(); headGemm.close(); cast.close(); rope.close(); norms.close();
         for (var b:buffers.reversed()) b.close();
     }
