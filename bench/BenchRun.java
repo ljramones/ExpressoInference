@@ -86,20 +86,36 @@ public final class BenchRun {
                 if (appendRows.length > 0) {
                     int reps = Integer.getInteger("bench.appendReps", 5);
                     var appends = new LinkedHashMap<String, Object>();
+                    // Cliff check (Larry, 2026-12-10): -Dbench.appendModes=single,chunk16,single-noattn,chunk16-noattn times
+                    // each append size in every mode, interleaved per size. chunk16: the append as successive passes of
+                    // at most 16 rows (SKINNY + C2.4), the head only after the last; -noattn: attention kernels skipped
+                    // (expresso.bench.skipAttention). The default (single) keeps the gate campaign's keys.
+                    String[] modes = System.getProperty("bench.appendModes", "single").split(",");
                     for (int k : appendRows) {
                         int[] rows = Arrays.copyOfRange(ids, depth, depth + k);
-                        var times = new ArrayList<Long>();
-                        for (int rep = -1; rep < reps; rep++) {
+                        for (String mode : modes) {
+                            boolean chunked = mode.startsWith("chunk16"), skip = mode.endsWith("-noattn");
+                            System.setProperty("expresso.bench.skipAttention", String.valueOf(skip));
+                            var times = new ArrayList<Long>();
+                            for (int rep = -1; rep < reps; rep++) {
+                                session.truncate(depth);
+                                long t = System.nanoTime();
+                                if (!chunked) session.append(rows, k - 1);
+                                else for (int o = 0; o < k; o += 16) {
+                                    int[] part = Arrays.copyOfRange(rows, o, Math.min(k, o + 16));
+                                    if (o + 16 >= k) session.append(part, part.length - 1);
+                                    else session.append(part);
+                                }
+                                if (rep >= 0) times.add(System.nanoTime() - t);
+                            }
+                            System.setProperty("expresso.bench.skipAttention", "false");
                             session.truncate(depth);
-                            long t = System.nanoTime();
-                            session.append(rows, k - 1);
-                            if (rep >= 0) times.add(System.nanoTime() - t);
+                            times.sort(null);
+                            long median = times.get(times.size() / 2);
+                            appends.put(modes.length == 1 && mode.equals("single") ? String.valueOf(k) : k + ":" + mode,
+                                    Map.of("rows", k, "mode", mode, "median_ms", ms(median), "min_ms", ms(times.get(0)),
+                                    "max_ms", ms(times.get(times.size() - 1)), "rows_per_s", k * 1e9 / median, "reps", reps));
                         }
-                        session.truncate(depth);
-                        times.sort(null);
-                        long median = times.get(times.size() / 2);
-                        appends.put(String.valueOf(k), Map.of("rows", k, "median_ms", ms(median), "min_ms", ms(times.get(0)),
-                                "max_ms", ms(times.get(times.size() - 1)), "rows_per_s", k * 1e9 / median, "reps", reps));
                     }
                     summary.put("appends", appends);
                 }

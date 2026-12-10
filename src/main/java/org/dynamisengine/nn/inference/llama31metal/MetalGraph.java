@@ -294,6 +294,9 @@ final class MetalGraph implements AutoCloseable {
         // Non-finite keys or values fail the step (KERNEL_ERROR): C2.4's row invariance assumes finite K/V.
         if (errors != null) cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD,errors);
         else cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD);
+        // Measurement branch only (Phase 2a cliff check, 2026-12-10): skip the attention kernels and their casts to time
+        // a pass's GEMMs alone. The KV write above still runs; the pass's attention output is left stale.
+        if (Boolean.getBoolean("expresso.bench.skipAttention")) return;
         float scale=(float)(1/Math.sqrt(HD));
         if (decodeAttention != null && m <= C24_ROWS) {
             if (m == 1) {
