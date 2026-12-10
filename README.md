@@ -6,6 +6,12 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 ## Architecture
 
+### Repositories
+
+<img src="docs/images/inference-stack.png" width="640" alt="How the repositories relate: NNJavaBridge connects NNJava models to the ExpressoInference engine; ExpressoInference runs on DynamisMLKernels (quantized GEMV, decode attention, prefill attention, sampler), which uses Vectrix and runs on DynamisGPU; NNJava builds on Vectrix; DynamisGPU targets Metal (the M4 Max production path) and Vulkan (MoltenVK, lavapipe in CI)">
+
+### Request flow
+
 ![How a request moves through ExpressoInference: CPU tokenizer and prefill chunking, a GPU forward pass of 1 to 512 rows through all 32 layers (RMSNorm, Q/K/V projections, RoPE, KV write and attention, O projection, RMSNorm, fused up/gate SwiGLU, down projection, then the final RMSNorm and LM head), the CPU sampler and stop check, with each generated token fed back as one decode row](docs/images/inference-engine.png)
 
 ## Requirements
