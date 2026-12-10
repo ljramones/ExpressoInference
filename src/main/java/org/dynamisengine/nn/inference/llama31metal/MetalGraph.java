@@ -19,6 +19,15 @@ final class MetalGraph implements AutoCloseable {
     static final int BATCH = 512;
     private static final GemmF16.Shape FFN_DECODE = GemmF16.Shape.ofTransposedB(1, F, D, 1, 0);
     private static final Duration TIMEOUT = Duration.ofMinutes(4);
+    /**
+     * Phase 2a W2 opt-in: {@code -Dexpresso.attention=c24} runs contract v2's C2.4 decode attention
+     * ({@link DecodeAttention}) for every pass of at most {@value #C24_ROWS} rows; {@code f16} (the default) keeps
+     * {@link AttentionF16}. Larger passes always use AttentionF16.
+     */
+    static final String ATTENTION_PROPERTY = "expresso.attention";
+    static final int C24_ROWS = 16;
+    /** Error-report slots per layer of a single-row step: two RoPE dispatches and the KV write. */
+    private static final int ERROR_SLOTS_PER_LAYER = 3;
     private final GpuDevice device;
     private final Gguf file;
     private final Norms norms;
@@ -26,6 +35,8 @@ final class MetalGraph implements AutoCloseable {
     private final Cast cast;
     private final QuantizedGemm quant, headGemm;
     private final AttentionF16 attention;
+    private final DecodeAttention decodeAttention;
+    private GpuBuffer decodePartials;
     private final PagedKvCache cache;
     private final Rope.Table ropeTable;
     private final List<GpuBuffer> buffers = new ArrayList<>();
@@ -115,6 +126,7 @@ final class MetalGraph implements AutoCloseable {
         quant = QuantizedGemm.createForFixedDispatches(device, GemmF16.Input.FP16, Precision.FP16);
         headGemm = QuantizedGemm.create(device, GemmF16.Input.FP16, Precision.FP32);
         attention = AttentionF16.create(device, Precision.FP16);
+        decodeAttention = decodeAttention(device);
         cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(capacity, PAGE)));
         float[] factors = file.floats("rope_freqs.weight");
         if (factors.length != HD / 2) throw new IllegalArgumentException("RoPE factor count");
@@ -145,7 +157,24 @@ final class MetalGraph implements AutoCloseable {
         q=activation(D); k=activation(KD); v=activation(KD); qr=activation(D); kr=activation(KD);
         heads=activation(D); attnOutput=activation(D); tokenOutput=activation(D); mid=activation(D);
         up=activation(F); gate=activation(F);
+        if (decodeAttention != null) decodePartials = buffer(decodeAttention.partialsBytes(H, C24_ROWS, HD));
     }
+
+    /** The C2.4 decode attention when {@value #ATTENTION_PROPERTY} opts in, else null. */
+    private static DecodeAttention decodeAttention(GpuDevice device) {
+        String mode = System.getProperty(ATTENTION_PROPERTY, "f16");
+        if (mode.equals("f16")) return null;
+        if (!mode.equals("c24")) throw new IllegalArgumentException(ATTENTION_PROPERTY + " must be f16 or c24: " + mode);
+        var c24 = DecodeAttention.create(device);
+        if (!c24.supported()) {
+            c24.close();
+            throw new UnsupportedOperationException("C2.4 decode attention is not supported on " + device.adapter().name());
+        }
+        return c24;
+    }
+
+    /** The decode attention in use for passes of at most 16 rows: "c24" or "f16". */
+    String attentionMode() { return decodeAttention != null ? "c24" : "f16"; }
 
     private GpuBuffer activation(int width) { return buffer(2L*BATCH*width); }
     private GpuBuffer buffer(long size) {
@@ -203,24 +232,24 @@ final class MetalGraph implements AutoCloseable {
     private record Rows(PagedKvCache.Sequence sequence, int start, int offset, int count) {}
 
     private void layer(GpuCommandEncoder e, List<Rows> segments, int i, int m, GpuBuffer in, GpuBuffer out,
-            GpuCommandEncoder.ErrorBatch ropeErrors, boolean reconstruct) {
+            GpuCommandEncoder.ErrorBatch errors, boolean reconstruct) {
         Layer b=layers[i];
         norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
         project(e,norm,b.q,q,m,Epilogue.NONE,null,null,reconstruct);
         project(e,norm,b.k,k,m,Epilogue.NONE,null,null,reconstruct);
         project(e,norm,b.v,v,m,Epilogue.NONE,null,null,reconstruct);
         // GGUF Q and K rows are already permuted to the GGML adjacent-pair convention.
-        rope.encode(e,q,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),ropeErrors);
-        rope.encode(e,k,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),ropeErrors);
+        rope.encode(e,q,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),errors);
+        rope.encode(e,k,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),errors);
         for (Rows segment : segments) {
             if (segments.size() == 1) {
-                attend(e, i, segment, kr, v, qr, tokenOutput);
+                attend(e, i, segment, kr, v, qr, tokenOutput, errors);
             } else {
                 try (var keyRows = kr.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
                      var valueRows = v.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
                      var queryRows = qr.slice(2L * D * segment.offset(), 2L * D * segment.count());
                      var outputRows = tokenOutput.slice(2L * D * segment.offset(), 2L * D * segment.count())) {
-                    attend(e, i, segment, keyRows, valueRows, queryRows, outputRows);
+                    attend(e, i, segment, keyRows, valueRows, queryRows, outputRows, errors);
                 }
             }
         }
@@ -235,11 +264,28 @@ final class MetalGraph implements AutoCloseable {
     }
 
     private void attend(GpuCommandEncoder e, int i, Rows segment, GpuBuffer keyRows, GpuBuffer valueRows,
-            GpuBuffer queryRows, GpuBuffer outputRows) {
+            GpuBuffer queryRows, GpuBuffer outputRows, GpuCommandEncoder.ErrorBatch errors) {
         int m = segment.count(), start = segment.start();
         var seq = segment.sequence();
-        cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD);
-        var shape=new AttentionF16.Shape(H,m,start+m,HD,(float)(1/Math.sqrt(HD)),true,KV,start+m);
+        // Non-finite keys or values fail the step (KERNEL_ERROR): C2.4's row invariance assumes finite K/V.
+        if (errors != null) cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD,errors);
+        else cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD);
+        float scale=(float)(1/Math.sqrt(HD));
+        if (decodeAttention != null && m <= C24_ROWS) {
+            if (m == 1) {
+                decodeAttention.encode(e,queryRows,cache,i,seq,outputRows,H,1,0,scale,decodePartials);
+            } else {
+                var headView=StridedView.of(0,new long[]{H,m,HD},new long[]{HD,D,1});
+                var headDest=StridedView.of(0,new long[]{H,m,HD},new long[]{(long)m*HD,HD,1});
+                cast.cast(e,Cast.Type.FP16,Cast.Type.FP16,queryRows,headView,heads,headDest);
+                decodeAttention.encode(e,heads,cache,i,seq,attnOutput,H,m,0,scale,decodePartials);
+                var tokenView=StridedView.of(0,new long[]{m,H,HD},new long[]{HD,(long)m*HD,1});
+                var tokenDest=StridedView.of(0,new long[]{m,H,HD},new long[]{D,HD,1});
+                cast.cast(e,Cast.Type.FP16,Cast.Type.FP16,attnOutput,tokenView,outputRows,tokenDest);
+            }
+            return;
+        }
+        var shape=new AttentionF16.Shape(H,m,start+m,HD,scale,true,KV,start+m);
         if (m==1) {
             attention.encode(e,queryRows,cache,i,seq,outputRows,shape);
         } else {
@@ -307,8 +353,8 @@ final class MetalGraph implements AutoCloseable {
             for (var segment : segments) cache.reserve(e, segment.sequence(), segment.count());
             var kv = cache.stats();
             highWaterPages = Math.max(highWaterPages, kv.pages() - kv.free());
-            var ropeErrors = count == 1 ? e.batchErrors(layers.length * 2) : null;
-            for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, ropeErrors, reconstruct);
+            var errors = count == 1 ? e.batchErrors(layers.length * ERROR_SLOTS_PER_LAYER) : null;
+            for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, errors, reconstruct);
             var reads = new GpuReadback[outputs.length];
             for (int j=0; j<outputs.length; j++) {
                 try (var row = x0.slice(2L * D * outputs[j], 2L * D)) {
@@ -336,6 +382,7 @@ final class MetalGraph implements AutoCloseable {
     @Override public void close() {
         if (dense != null) dense.close();
         if (unpack != null) unpack.close();
+        if (decodeAttention != null) decodeAttention.close();
         cache.close(); attention.close(); quant.close(); headGemm.close(); cast.close(); rope.close(); norms.close();
         for (var b:buffers.reversed()) b.close();
     }
