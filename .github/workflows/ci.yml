@@ -18,6 +18,8 @@ jobs:
           java-version: '25'
       - name: Install the verified runtime bundles
         run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
+      - name: Build DynamisMLKernels at the pinned commit (Phase 2a; dropped at W6)
+        run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-pinned-kernels.sh
       - name: Verify
         run: mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" clean verify
 
@@ -39,6 +41,8 @@ jobs:
           java-version: '25'
       - name: Install the verified runtime bundles
         run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
+      - name: Build DynamisMLKernels at the pinned commit (Phase 2a; dropped at W6)
+        run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-pinned-kernels.sh
       - name: Tests including the real-checkpoint hardware test
         run: |
           python3 scripts/with-benchmark-lock.py -- mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" \
@@ -49,11 +53,22 @@ jobs:
         run: |
           java -cp "target/classes:target/test-classes:$(cat target/runtime-cp.txt)" \
             org.dynamisengine.nn.inference.llama31metal.TokenizerParity "$GGUF" "$FIXTURES/tokenizer-oracle"
-      - name: 4K logit gates and byte equality with the qualified engine capture
+      # Contract v2 (Phase 2a) changes summation orders, so while DynamisMLKernels is pinned the engine can't equal the
+      # 0.1.x capture byte for byte: the llama.cpp gates alone apply until W7 freezes the new capture.
+      - name: 4K logit gates (and byte equality with the qualified capture, outside the Phase 2a pin)
+        run: |
+          capture=()
+          [[ -f .github/scripts/kernels-pin ]] || capture=(--runner-reference "$FIXTURES/4k-engine")
+          python3 scripts/with-benchmark-lock.py -- python3 scripts/checkpoint.py --model "$GGUF" \
+            --tokens "$FIXTURES/4k/tokens.csv" --depth 4096 --precision direct --reference "$FIXTURES/4k" \
+            "${capture[@]}" --out "$RUNNER_TEMP/ctx4k" --cycles 1 --generation-cycles 1
+      - name: 4K logit gates with C2.4 decode attention (-Dexpresso.attention=c24)
+        env:
+          JAVA_TOOL_OPTIONS: -Dexpresso.attention=c24
         run: |
           python3 scripts/with-benchmark-lock.py -- python3 scripts/checkpoint.py --model "$GGUF" \
             --tokens "$FIXTURES/4k/tokens.csv" --depth 4096 --precision direct --reference "$FIXTURES/4k" \
-            --runner-reference "$FIXTURES/4k-engine" --out "$RUNNER_TEMP/ctx4k" --cycles 1 --generation-cycles 1
+            --out "$RUNNER_TEMP/ctx4k-c24" --cycles 1 --generation-cycles 1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -62,4 +77,7 @@ jobs:
             ${{ runner.temp }}/ctx4k/*.json
             ${{ runner.temp }}/ctx4k/*.csv
             ${{ runner.temp }}/ctx4k/process.log
+            ${{ runner.temp }}/ctx4k-c24/*.json
+            ${{ runner.temp }}/ctx4k-c24/*.csv
+            ${{ runner.temp }}/ctx4k-c24/process.log
             target/surefire-reports/
