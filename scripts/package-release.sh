@@ -8,6 +8,10 @@ version=$(python3 -c 'import xml.etree.ElementTree as E; print(E.parse("pom.xml"
 case $version in
   *-SNAPSHOT) echo "pom.xml has snapshot version $version; set the release version first" >&2; exit 1 ;;
 esac
+# A release never depends on a snapshot: Phase 2a builds DynamisMLKernels from a pinned commit until W6.
+if [ -f .github/scripts/kernels-pin ] || grep -q -- '-SNAPSHOT</' pom.xml; then
+  echo "pom.xml depends on a snapshot (DynamisMLKernels pinned for Phase 2a); release after W6 drops the pin" >&2; exit 1
+fi
 rm -rf "$repo/target/release"
 mvn clean deploy "-DaltDeploymentRepository=github-release::file://$repo/target/release/repository" "$@"
 python3 scripts/package-release.py "$version" "$repo/target/release/repository"
