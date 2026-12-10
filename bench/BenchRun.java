@@ -39,7 +39,14 @@ public final class BenchRun {
         String appendList = System.getProperty("bench.appends", "");
         int[] appendRows = appendList.isEmpty() ? new int[0] : Arrays.stream(appendList.split(",")).mapToInt(a -> Integer.parseInt(a.trim())).toArray();
         int extra = Math.max(decode, Arrays.stream(appendRows).max().orElse(0));
-        int[] ids = tokens(Path.of(args[1]), depth + extra);
+        int[] ids = tokens(Path.of(args[1]), depth + decode);
+        if (ids.length < depth + extra) {
+            // Appends longer than the inventory's tokens past the depth reuse its first tokens: an append's time doesn't
+            // depend on which token ids it carries, and the prompt and decode tokens are unchanged.
+            int[] grown = Arrays.copyOf(ids, depth + extra);
+            for (int i = ids.length; i < grown.length; i++) grown[i] = ids[i - ids.length];
+            ids = grown;
+        }
         if (depth < 1 || decode < 1 || cycles < 1 || generationCycles < 0) throw new IllegalArgumentException("counts");
         var summary = new LinkedHashMap<String, Object>();
         summary.put("depth", depth);
