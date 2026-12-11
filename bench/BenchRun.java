@@ -35,15 +35,27 @@ public final class BenchRun {
         };
         Path out = Files.createDirectories(Path.of(args[7]));
         boolean profile = args.length == 9;
+        // Phase 2a W3 (Larry, 2026-12-10): -Dbench.appends=17,32,... times engine appends of that many rows over the prefix.
+        String appendList = System.getProperty("bench.appends", "");
+        int[] appendRows = appendList.isEmpty() ? new int[0] : Arrays.stream(appendList.split(",")).mapToInt(a -> Integer.parseInt(a.trim())).toArray();
+        int extra = Math.max(decode, Arrays.stream(appendRows).max().orElse(0));
         int[] ids = tokens(Path.of(args[1]), depth + decode);
+        if (ids.length < depth + extra) {
+            // Appends longer than the inventory's tokens past the depth reuse its first tokens: an append's time doesn't
+            // depend on which token ids it carries, and the prompt and decode tokens are unchanged.
+            int[] grown = Arrays.copyOf(ids, depth + extra);
+            for (int i = ids.length; i < grown.length; i++) grown[i] = ids[i - ids.length];
+            ids = grown;
+        }
         if (depth < 1 || decode < 1 || cycles < 1 || generationCycles < 0) throw new IllegalArgumentException("counts");
         var summary = new LinkedHashMap<String, Object>();
         summary.put("depth", depth);
         summary.put("decode_tokens", decode);
         summary.put("prefill_precision", args[6]);
         summary.put("attention", System.getProperty("expresso.attention", "f16"));   // Phase 2a W2 opt-in (MetalGraph)
+        summary.put("prefill", System.getProperty("expresso.prefill", "f16"));   // Phase 2a W3 opt-in (MetalGraph)
         long opening = System.nanoTime();
-        try (var model = LlamaModel.open(gguf, depth + decode, precision)) {
+        try (var model = LlamaModel.open(gguf, depth + extra, precision)) {
             var load = model.loadTimes();
             summary.put("load", Map.of("total_ms", ms(load.totalReadyNs()), "repack_ms", ms(load.matrixRepackNs()),
                     "upload_ms", ms(load.uploadAndWaitNs()), "open_validate_ms", ms(load.ggufOpenAndValidationNs()),
@@ -67,6 +79,38 @@ public final class BenchRun {
                 long warmingDecode = System.nanoTime();
                 for (int i = 0; i < decode; i++) session.decode(ids[depth + i]);
                 summary.put("warmup_ms", ms(System.nanoTime() - warmingDecode + (start - warming)));
+
+                // Engine appends: one forward pass of k rows over the resident prefix (rows of 17+ take the prefill
+                // attention path), truncated back each time; one untimed append per size, then the median of
+                // -Dbench.appendReps (default 5).
+                if (appendRows.length > 0) {
+                    int reps = Integer.getInteger("bench.appendReps", 5);
+                    var appends = new LinkedHashMap<String, Object>();
+                    // Protocol (Larry, 2026-12-10): the first timed cell of a process is discarded, so the first size runs
+                    // its untimed append and reps once before it is measured.
+                    {
+                        int k = appendRows[0];
+                        int[] rows = Arrays.copyOfRange(ids, depth, depth + k);
+                        for (int rep = -1; rep < reps; rep++) { session.truncate(depth); session.append(rows, k - 1); }
+                        session.truncate(depth);
+                    }
+                    for (int k : appendRows) {
+                        int[] rows = Arrays.copyOfRange(ids, depth, depth + k);
+                        var times = new ArrayList<Long>();
+                        for (int rep = -1; rep < reps; rep++) {
+                            session.truncate(depth);
+                            long t = System.nanoTime();
+                            session.append(rows, k - 1);
+                            if (rep >= 0) times.add(System.nanoTime() - t);
+                        }
+                        session.truncate(depth);
+                        times.sort(null);
+                        long median = times.get(times.size() / 2);
+                        appends.put(String.valueOf(k), Map.of("rows", k, "median_ms", ms(median), "min_ms", ms(times.get(0)),
+                                "max_ms", ms(times.get(times.size() - 1)), "rows_per_s", k * 1e9 / median, "reps", reps));
+                    }
+                    summary.put("appends", appends);
+                }
 
                 try (var steps = Files.newBufferedWriter(out.resolve("steps.csv"))) {
                     steps.write("cycle,position,wall_ns,gpu_ns\n");

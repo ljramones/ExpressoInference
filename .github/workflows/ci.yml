@@ -69,6 +69,13 @@ jobs:
           python3 scripts/with-benchmark-lock.py -- python3 scripts/checkpoint.py --model "$GGUF" \
             --tokens "$FIXTURES/4k/tokens.csv" --depth 4096 --precision direct --reference "$FIXTURES/4k" \
             --out "$RUNNER_TEMP/ctx4k-c24" --cycles 1 --generation-cycles 1
+      - name: 4K logit gates with C2.4 and C2.5 prefill attention (-Dexpresso.attention=c24 -Dexpresso.prefill=c25)
+        env:
+          JAVA_TOOL_OPTIONS: -Dexpresso.attention=c24 -Dexpresso.prefill=c25
+        run: |
+          python3 scripts/with-benchmark-lock.py -- python3 scripts/checkpoint.py --model "$GGUF" \
+            --tokens "$FIXTURES/4k/tokens.csv" --depth 4096 --precision direct --reference "$FIXTURES/4k" \
+            --out "$RUNNER_TEMP/ctx4k-c25" --cycles 1 --generation-cycles 1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -80,4 +87,7 @@ jobs:
             ${{ runner.temp }}/ctx4k-c24/*.json
             ${{ runner.temp }}/ctx4k-c24/*.csv
             ${{ runner.temp }}/ctx4k-c24/process.log
+            ${{ runner.temp }}/ctx4k-c25/*.json
+            ${{ runner.temp }}/ctx4k-c25/*.csv
+            ${{ runner.temp }}/ctx4k-c25/process.log
             target/surefire-reports/
