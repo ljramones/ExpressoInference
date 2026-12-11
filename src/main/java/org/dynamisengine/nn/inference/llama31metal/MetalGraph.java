@@ -248,7 +248,8 @@ final class MetalGraph implements AutoCloseable {
         captureInput(e, w, in, m);
         // Measurement branch only: expresso.bench.reconstructAny takes the FP16 reconstruction at any row count.
         if ((m == BATCH || Boolean.getBoolean("expresso.bench.reconstructAny")) && reconstruct && directPrefill && w != head && w.safeHalf()) {
-            unpack.unpackF16(e, w.shape(), w.data(), directScratch);
+            // Measurement branch only: expresso.bench.skipUnpack times the dense GEMM alone (on the stale scratch).
+            if (!Boolean.getBoolean("expresso.bench.skipUnpack")) unpack.unpackF16(e, w.shape(), w.data(), directScratch);
             dense.encode(e, in, directScratch, out, shape, ep, null, g, residual);
             return;
         }

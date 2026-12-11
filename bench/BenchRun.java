@@ -91,6 +91,13 @@ public final class BenchRun {
                     // at most 16 rows (SKINNY + C2.4), the head only after the last; -noattn: attention kernels skipped
                     // (expresso.bench.skipAttention). The default (single) keeps the gate campaign's keys.
                     String[] modes = System.getProperty("bench.appendModes", "single").split(",");
+                    // Protocol (Larry, 2026-12-10): the first timed cell of a process is discarded.
+                    {
+                        int k = appendRows[0];
+                        int[] rows = Arrays.copyOfRange(ids, depth, depth + k);
+                        for (int rep = -1; rep < reps; rep++) { session.truncate(depth); session.append(rows, k - 1); }
+                        session.truncate(depth);
+                    }
                     for (int k : appendRows) {
                         int[] rows = Arrays.copyOfRange(ids, depth, depth + k);
                         for (String mode : modes) {
@@ -98,6 +105,8 @@ public final class BenchRun {
                             System.setProperty("expresso.bench.skipAttention", String.valueOf(skip));
                             // -recon: FP16 weight reconstruction at this row count (needs PRECISION direct)
                             System.setProperty("expresso.bench.reconstructAny", String.valueOf(recon));
+                            // -nounpack: the reconstruction's dense GEMM alone (unpack skipped; stale weights)
+                            System.setProperty("expresso.bench.skipUnpack", String.valueOf(mode.contains("nounpack")));
                             var times = new ArrayList<Long>();
                             for (int rep = -1; rep < reps; rep++) {
                                 session.truncate(depth);
@@ -112,6 +121,7 @@ public final class BenchRun {
                             }
                             System.setProperty("expresso.bench.skipAttention", "false");
                             System.setProperty("expresso.bench.reconstructAny", "false");
+                            System.setProperty("expresso.bench.skipUnpack", "false");
                             session.truncate(depth);
                             times.sort(null);
                             long median = times.get(times.size() / 2);
