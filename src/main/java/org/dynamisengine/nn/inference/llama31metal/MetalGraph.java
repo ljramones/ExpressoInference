@@ -32,6 +32,12 @@ final class MetalGraph implements AutoCloseable {
      */
     static final String PREFILL_PROPERTY = "expresso.prefill";
     static final int C24_ROWS = 16;
+    /**
+     * C2.5 takes prefill-form segments of more than this many rows; segments of 17 to 48 rows keep AttentionF16, the second
+     * prefill kernel (Larry's W3 short-append decision, 2026-12-10: measured crossover, 48 rows C2.5 1.15x slower, 49 rows
+     * 0.70x, over 8K and 32K keys). The switch keys on each segment's own row count, never a packed pass's total.
+     */
+    static final int C25_ABOVE_ROWS = 48;
     /** Error-report slots per layer of a single-row step: two RoPE dispatches and the KV write. */
     private static final int ERROR_SLOTS_PER_LAYER = 3;
     private final GpuDevice device;
@@ -194,7 +200,7 @@ final class MetalGraph implements AutoCloseable {
         return c25;
     }
 
-    /** The prefill attention in use for passes of more than 16 rows: "c25" or "f16". */
+    /** The prefill attention in use for passes of more than 48 rows (17-48 rows: AttentionF16): "c25" or "f16". */
     String prefillMode() { return prefillAttention != null ? "c25" : "f16"; }
 
     /** The decode attention in use for passes of at most 16 rows: "c24" or "f16". */
@@ -309,7 +315,7 @@ final class MetalGraph implements AutoCloseable {
             }
             return;
         }
-        if (prefillAttention != null && m > C24_ROWS) {
+        if (prefillAttention != null && m > C25_ABOVE_ROWS) {
             var headView=StridedView.of(0,new long[]{H,m,HD},new long[]{HD,D,1});
             var headDest=StridedView.of(0,new long[]{H,m,HD},new long[]{(long)m*HD,HD,1});
             cast.cast(e,Cast.Type.FP16,Cast.Type.FP16,queryRows,headView,heads,headDest);

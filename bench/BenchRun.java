@@ -86,6 +86,14 @@ public final class BenchRun {
                 if (appendRows.length > 0) {
                     int reps = Integer.getInteger("bench.appendReps", 5);
                     var appends = new LinkedHashMap<String, Object>();
+                    // Protocol (Larry, 2026-12-10): the first timed cell of a process is discarded, so the first size runs
+                    // its untimed append and reps once before it is measured.
+                    {
+                        int k = appendRows[0];
+                        int[] rows = Arrays.copyOfRange(ids, depth, depth + k);
+                        for (int rep = -1; rep < reps; rep++) { session.truncate(depth); session.append(rows, k - 1); }
+                        session.truncate(depth);
+                    }
                     for (int k : appendRows) {
                         int[] rows = Arrays.copyOfRange(ids, depth, depth + k);
                         var times = new ArrayList<Long>();
