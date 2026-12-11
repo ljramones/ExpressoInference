@@ -94,8 +94,10 @@ public final class BenchRun {
                     for (int k : appendRows) {
                         int[] rows = Arrays.copyOfRange(ids, depth, depth + k);
                         for (String mode : modes) {
-                            boolean chunked = mode.startsWith("chunk16"), skip = mode.endsWith("-noattn");
+                            boolean chunked = mode.startsWith("chunk16"), skip = mode.contains("noattn"), recon = mode.contains("recon");
                             System.setProperty("expresso.bench.skipAttention", String.valueOf(skip));
+                            // -recon: FP16 weight reconstruction at this row count (needs PRECISION direct)
+                            System.setProperty("expresso.bench.reconstructAny", String.valueOf(recon));
                             var times = new ArrayList<Long>();
                             for (int rep = -1; rep < reps; rep++) {
                                 session.truncate(depth);
@@ -109,6 +111,7 @@ public final class BenchRun {
                                 if (rep >= 0) times.add(System.nanoTime() - t);
                             }
                             System.setProperty("expresso.bench.skipAttention", "false");
+                            System.setProperty("expresso.bench.reconstructAny", "false");
                             session.truncate(depth);
                             times.sort(null);
                             long median = times.get(times.size() / 2);

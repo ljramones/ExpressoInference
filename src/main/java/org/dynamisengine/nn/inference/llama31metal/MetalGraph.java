@@ -246,7 +246,8 @@ final class MetalGraph implements AutoCloseable {
     private void project(GpuCommandEncoder e, GpuBuffer in, Weight w, GpuBuffer out, int m, Epilogue ep, GpuBuffer g, GpuBuffer residual, boolean reconstruct) {
         var shape=GemmF16.Shape.ofTransposedB(m,w.shape.rows(),w.shape.cols(),1,0);
         captureInput(e, w, in, m);
-        if (m == BATCH && reconstruct && directPrefill && w != head && w.safeHalf()) {
+        // Measurement branch only: expresso.bench.reconstructAny takes the FP16 reconstruction at any row count.
+        if ((m == BATCH || Boolean.getBoolean("expresso.bench.reconstructAny")) && reconstruct && directPrefill && w != head && w.safeHalf()) {
             unpack.unpackF16(e, w.shape(), w.data(), directScratch);
             dense.encode(e, in, directScratch, out, shape, ep, null, g, residual);
             return;
