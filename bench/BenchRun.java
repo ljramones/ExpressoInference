@@ -107,20 +107,53 @@ public final class BenchRun {
                         for (int rep = -1; rep < reps; rep++) { session.truncate(depth); session.append(rows, k - 1); }
                         session.truncate(depth);
                     }
+                    // -Dbench.appendModes (overnight measurement branch): each size in every mode, interleaved per size:
+                    // single (one pass), chunk16 (passes of at most 16 rows), with -noattn (expresso.bench.skip=attention),
+                    // -recon (FP16 reconstruction for passes of more than 16 rows; PRECISION direct) and -nounpack (the
+                    // reconstruction's dense GEMM alone). The default (single) keeps the gate campaigns' keys.
+                    String[] modes = System.getProperty("bench.appendModes", "single").split(",");
                     for (int k : appendRows) {
                         int[] rows = Arrays.copyOfRange(ids, depth, depth + k);
-                        var times = new ArrayList<Long>();
-                        for (int rep = -1; rep < reps; rep++) {
+                        for (String mode : modes) {
+                            boolean chunked = mode.startsWith("chunk16");
+                            setMode(mode);
+                            var times = new ArrayList<Long>();
+                            for (int rep = -1; rep < reps; rep++) {
+                                session.truncate(depth);
+                                long t = System.nanoTime();
+                                if (!chunked) session.append(rows, k - 1);
+                                else for (int o = 0; o < k; o += 16) {
+                                    int[] part = Arrays.copyOfRange(rows, o, Math.min(k, o + 16));
+                                    if (o + 16 >= k) session.append(part, part.length - 1);
+                                    else session.append(part);
+                                }
+                                if (rep >= 0) times.add(System.nanoTime() - t);
+                            }
+                            setMode("single");
                             session.truncate(depth);
-                            long t = System.nanoTime();
-                            session.append(rows, k - 1);
-                            if (rep >= 0) times.add(System.nanoTime() - t);
+                            times.sort(null);
+                            long median = times.get(times.size() / 2);
+                            appends.put(modes.length == 1 && mode.equals("single") ? String.valueOf(k) : k + ":" + mode,
+                                    Map.of("rows", k, "mode", mode, "median_ms", ms(median), "min_ms", ms(times.get(0)),
+                                    "max_ms", ms(times.get(times.size() - 1)), "rows_per_s", k * 1e9 / median, "reps", reps));
+                        }
+                    }
+                    // -Dbench.appendLogitsDir=DIR (accuracy gates): the logits of each append's last row, as
+                    // DIR/<mode>/logits-<position>.f32 (the oracle reference's format), for every -Dbench.appendLogitsModes
+                    // mode (default: single, i.e. the default path, and single-recon).
+                    String logitsDir = System.getProperty("bench.appendLogitsDir");
+                    if (logitsDir != null) {
+                        for (String mode : System.getProperty("bench.appendLogitsModes", "single,single-recon").split(",")) {
+                            Path dir = Files.createDirectories(Path.of(logitsDir, mode));
+                            setMode(mode);
+                            for (int k : appendRows) {
+                                session.truncate(depth);
+                                float[] logits = session.append(Arrays.copyOfRange(ids, depth, depth + k), k - 1)[0];
+                                Files.write(dir.resolve("logits-" + (depth + k - 1) + ".f32"), bytes(logits));
+                            }
+                            setMode("single");
                         }
                         session.truncate(depth);
-                        times.sort(null);
-                        long median = times.get(times.size() / 2);
-                        appends.put(String.valueOf(k), Map.of("rows", k, "median_ms", ms(median), "min_ms", ms(times.get(0)),
-                                "max_ms", ms(times.get(times.size() - 1)), "rows_per_s", k * 1e9 / median, "reps", reps));
                     }
                     summary.put("appends", appends);
                     // -Dbench.appendDump=true: SHA-256 of the logits of each append's last row (the arms' bit check)
@@ -169,6 +202,38 @@ public final class BenchRun {
                             "step_ms_p50", ms(percentile(stepWall, 50)), "step_ms_p95", ms(percentile(stepWall, 95))));
                 }
                 summary.put("probe_logits_sha256", probes);
+
+                // -Dbench.decodeAblations=attention,qkvo,ffn,norms,head (overnight measurement branch): one teacher-forced
+                // cycle of DECODE-TOKENS per (round, class), the classes interleaved with the full step ("none"), A B C
+                // then C B A for -Dbench.ablationRounds (default 3) rounds; expresso.bench.skip=<class> during the cycle.
+                String ablations = System.getProperty("bench.decodeAblations", "");
+                if (!ablations.isEmpty()) {
+                    var classes = new ArrayList<String>(List.of("none"));
+                    classes.addAll(Arrays.asList(ablations.split(",")));
+                    int rounds = Integer.getInteger("bench.ablationRounds", 3);
+                    var perClass = new LinkedHashMap<String, List<Double>>();
+                    for (String c : classes) perClass.put(c, new ArrayList<>());
+                    for (int r = 0; r < rounds; r++) {
+                        var order = new ArrayList<>(classes);
+                        if (r % 2 == 1) java.util.Collections.reverse(order);
+                        for (String c : order) {
+                            System.setProperty("expresso.bench.skip", c.equals("none") ? "" : c);
+                            session.truncate(depth);
+                            long began = System.nanoTime();
+                            for (int i = 0; i < decode; i++) session.decode(ids[depth + i]);
+                            perClass.get(c).add((System.nanoTime() - began) / 1e6 / decode);
+                            System.setProperty("expresso.bench.skip", "");
+                        }
+                    }
+                    session.truncate(depth);
+                    var result = new LinkedHashMap<String, Object>();
+                    double full = median(perClass.get("none"));
+                    for (var en : perClass.entrySet()) {
+                        double msTok = median(en.getValue());
+                        result.put(en.getKey(), Map.of("ms_per_token", msTok, "share_ms", full - msTok, "runs_ms", en.getValue()));
+                    }
+                    summary.put("decode_ablations", result);
+                }
 
                 if (generationCycles > 0) {
                     var gaps = new ArrayList<Long>();
@@ -253,6 +318,20 @@ public final class BenchRun {
 
     private static String sha(float[] values) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes(values)));
+    }
+
+    /** Measurement modes (overnight branch): the MetalGraph switches for an append mode name. */
+    private static void setMode(String mode) {
+        System.setProperty("expresso.bench.skip", mode.contains("noattn") ? "attention" : "");
+        System.setProperty("expresso.bench.reconstructAny", String.valueOf(mode.contains("recon")));
+        System.setProperty("expresso.bench.skipUnpack", String.valueOf(mode.contains("nounpack")));
+    }
+
+    private static double median(List<Double> values) {
+        var sorted = new ArrayList<>(values);
+        sorted.sort(null);
+        int n = sorted.size();
+        return n % 2 == 1 ? sorted.get(n / 2) : (sorted.get(n / 2 - 1) + sorted.get(n / 2)) / 2;
     }
 
     private static String dump(Path out, int position, float[] values) throws Exception {

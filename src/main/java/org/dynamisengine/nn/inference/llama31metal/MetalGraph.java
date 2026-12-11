@@ -252,8 +252,8 @@ final class MetalGraph implements AutoCloseable {
     private void project(GpuCommandEncoder e, GpuBuffer in, Weight w, GpuBuffer out, int m, Epilogue ep, GpuBuffer g, GpuBuffer residual, boolean reconstruct) {
         var shape=GemmF16.Shape.ofTransposedB(m,w.shape.rows(),w.shape.cols(),1,0);
         captureInput(e, w, in, m);
-        if (m == BATCH && reconstruct && directPrefill && w != head && w.safeHalf()) {
-            unpack.unpackF16(e, w.shape(), w.data(), directScratch);
+        if ((m == BATCH || (reconstructAny && m > 16)) && reconstruct && directPrefill && w != head && w.safeHalf()) {
+            if (!skipUnpack) unpack.unpackF16(e, w.shape(), w.data(), directScratch);
             dense.encode(e, in, directScratch, out, shape, ep, null, g, residual);
             return;
         }
@@ -261,16 +261,40 @@ final class MetalGraph implements AutoCloseable {
     }
     private record Rows(PagedKvCache.Sequence sequence, int start, int offset, int count) {}
 
+    // Measurement branch only (Phase 2a overnight, 2026-12-10), read once per step from system properties:
+    //   expresso.bench.skip = comma list of attention (KV write, attention kernels and their casts), qkvo (the Q, K, V
+    //   and O projections), ffn (up, gate, down), norms (the RMS norms and RoPE), head (final norm, LM head, logits
+    //   download); outputs of skipped work are left stale, so the logits are meaningless: timing only.
+    //   expresso.bench.reconstructAny: FP16 weight reconstruction for every pass of more than 16 rows (direct precision).
+    //   expresso.bench.skipUnpack: the reconstruction's dense GEMM without its unpack (stale scratch).
+    private boolean skipAttention, skipQkvo, skipFfn, skipNorms, skipHead, reconstructAny, skipUnpack;
+
+    private void readMeasurementSwitches() {
+        String skip = System.getProperty("expresso.bench.skip", "");
+        if (Boolean.getBoolean("expresso.bench.skipAttention") && !skip.contains("attention")) skip = skip + ",attention";
+        skipAttention = skip.contains("attention");
+        skipQkvo = skip.contains("qkvo");
+        skipFfn = skip.contains("ffn");
+        skipNorms = skip.contains("norms");
+        skipHead = skip.contains("head");
+        reconstructAny = Boolean.getBoolean("expresso.bench.reconstructAny");
+        skipUnpack = Boolean.getBoolean("expresso.bench.skipUnpack");
+    }
+
     private void layer(GpuCommandEncoder e, List<Rows> segments, int i, int m, GpuBuffer in, GpuBuffer out,
             GpuCommandEncoder.ErrorBatch errors, boolean reconstruct) {
         Layer b=layers[i];
-        norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
-        project(e,norm,b.q,q,m,Epilogue.NONE,null,null,reconstruct);
-        project(e,norm,b.k,k,m,Epilogue.NONE,null,null,reconstruct);
-        project(e,norm,b.v,v,m,Epilogue.NONE,null,null,reconstruct);
+        if (!skipNorms) norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
+        if (!skipQkvo) {
+            project(e,norm,b.q,q,m,Epilogue.NONE,null,null,reconstruct);
+            project(e,norm,b.k,k,m,Epilogue.NONE,null,null,reconstruct);
+            project(e,norm,b.v,v,m,Epilogue.NONE,null,null,reconstruct);
+        }
         // GGUF Q and K rows are already permuted to the GGML adjacent-pair convention.
-        rope.encode(e,q,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),errors);
-        rope.encode(e,k,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),errors);
+        if (!skipNorms) {
+            rope.encode(e,q,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),errors);
+            rope.encode(e,k,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),errors);
+        }
         for (Rows segment : segments) {
             if (segments.size() == 1) {
                 attend(e, i, segment, kr, v, qr, tokenOutput, errors);
@@ -283,14 +307,16 @@ final class MetalGraph implements AutoCloseable {
                 }
             }
         }
-        project(e,tokenOutput,b.o,mid,m,Epilogue.NONE.withResidual(),null,in,reconstruct);
-        norms.encode(e,Norms.Kind.RMS,mid,null,null,b.n2,null,norm,Norms.Shape.of(m,D,epsilon));
+        if (!skipQkvo) project(e,tokenOutput,b.o,mid,m,Epilogue.NONE.withResidual(),null,in,reconstruct);
+        if (!skipNorms) norms.encode(e,Norms.Kind.RMS,mid,null,null,b.n2,null,norm,Norms.Shape.of(m,D,epsilon));
         // GGUF validation fixes both weights to the same Q4_K dimensions. Respect a caller's reproducible TILED policy.
-        if (m != 1 || !tryFusedUpGate(e, b)) {
-            project(e,norm,b.up,up,m,Epilogue.NONE,null,null,reconstruct);
-            project(e,norm,b.gate,gate,m,Epilogue.NONE.withActivation(Epilogue.Activation.SILU).withGate(),up,null,reconstruct);
+        if (!skipFfn) {
+            if (m != 1 || !tryFusedUpGate(e, b)) {
+                project(e,norm,b.up,up,m,Epilogue.NONE,null,null,reconstruct);
+                project(e,norm,b.gate,gate,m,Epilogue.NONE.withActivation(Epilogue.Activation.SILU).withGate(),up,null,reconstruct);
+            }
+            project(e,gate,b.down,out,m,Epilogue.NONE.withResidual(),null,mid,reconstruct);
         }
-        project(e,gate,b.down,out,m,Epilogue.NONE.withResidual(),null,mid,reconstruct);
     }
 
     private void attend(GpuCommandEncoder e, int i, Rows segment, GpuBuffer keyRows, GpuBuffer valueRows,
@@ -298,6 +324,7 @@ final class MetalGraph implements AutoCloseable {
         int m = segment.count(), start = segment.start();
         var seq = segment.sequence();
         // Non-finite keys or values fail the step (KERNEL_ERROR): C2.4's row invariance assumes finite K/V.
+        if (skipAttention) return;   // measurement branch: KV write and attention skipped
         if (errors != null) cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD,errors);
         else cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD);
         float scale=(float)(1/Math.sqrt(HD));
@@ -364,6 +391,7 @@ final class MetalGraph implements AutoCloseable {
     /** The session layer validates token IDs, positions and capacity before submitting. */
     float[][] append(List<Input> inputs, int[] outputs, boolean reconstruct) {
         long started = System.nanoTime();
+        readMeasurementSwitches();
         int count = 0;
         var segments = new ArrayList<Rows>(inputs.size());
         for (var segment : inputs) {
@@ -396,7 +424,7 @@ final class MetalGraph implements AutoCloseable {
             var errors = count == 1 ? e.batchErrors(layers.length * ERROR_SLOTS_PER_LAYER) : null;
             for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, errors, reconstruct);
             var reads = new GpuReadback[outputs.length];
-            for (int j=0; j<outputs.length; j++) {
+            for (int j=0; j<outputs.length && !skipHead; j++) {
                 try (var row = x0.slice(2L * D * outputs[j], 2L * D)) {
                     norms.encode(e, Norms.Kind.RMS, row, null, null, finalNorm, null, norm, Norms.Shape.of(1,D,epsilon));
                 }
@@ -408,7 +436,7 @@ final class MetalGraph implements AutoCloseable {
                 for (var c : captured) capture.accept(c.weight(), c.row().bytes());
                 for (int j=0; j<reads.length; j++) {
                     result[j] = new float[VOCAB];
-                    ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
+                    if (reads[j] != null) ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
                 }
                 long gpuNs = submission.gpuTime().map(Duration::toNanos).orElse(-1L);
                 var dispatches = profiled ? submission.dispatchTimings().stream()
