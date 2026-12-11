@@ -14,6 +14,16 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 ![How a request moves through ExpressoInference: CPU tokenizer and prefill chunking, a GPU forward pass of 1 to 512 rows through all 32 layers (RMSNorm, Q/K/V projections, RoPE, KV write and attention, O projection, RMSNorm, fused up/gate SwiGLU, down projection, then the final RMSNorm and LM head), the CPU sampler and stop check, with each generated token fed back as one decode row](docs/images/inference-engine.png)
 
+## Why ExpressoInference
+
+Most local LLM engines can give different answers to the same question. The reason isn't randomness: the GPU adds numbers up in a different order depending on how busy it is or how the work happens to be split, and in floating-point arithmetic a different order can give a different result. One changed digit early in an answer changes every word after it.
+
+ExpressoInference is built so that this can't happen. The same model, prompt and seed produce the same output, bit for bit, every time on the same machine, and the work in progress extends that guarantee to batched requests. That makes LLM output testable, debuggable and auditable in a way most engines can't offer, and the goal is to deliver it at the speed of the fastest engines on Apple Silicon.
+
+The engine is built from scratch in Java: its own GPU runtime over Metal and Vulkan, its own quantized kernels, and a written numerical contract that every kernel is tested against: bit for bit wherever the contract fixes the order.
+
+**[Read the technology explainer](docs/why-expresso.md)** for how it works, why it is hard, and where it stands today.
+
 ## Requirements
 
 - **macOS 15 or later.** This is a minimum, not a recommendation. macOS 15 is the first release in which Metal's compiler lets floating-point contraction be switched off, and the engine's bit-exact, reproducible results depend on that: kernels compile in safe math mode with `fp contract(off)`. Older macOS is not supported, and there is no degraded mode.
