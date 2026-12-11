@@ -38,6 +38,12 @@ final class MetalGraph implements AutoCloseable {
      * 0.70x, over 8K and 32K keys). The switch keys on each segment's own row count, never a packed pass's total.
      */
     static final int C25_ABOVE_ROWS = 48;
+    /**
+     * Under {@code ALLOW_FP16_AT_512}, prefill-form passes of more than this many rows reconstruct each eligible layer
+     * weight to FP16 and run the dense GEMM (Larry's decision D6, 2026-12-11: C2.2's default tier, 17-512 rows; it was
+     * 512-row passes only). Passes of at most 16 rows stay on SKINNY (C2.1), and the packed precision keeps TILED.
+     */
+    static final int RECONSTRUCT_ABOVE_ROWS = 16;
     /** Error-report slots per layer of a single-row step: two RoPE dispatches and the KV write. */
     private static final int ERROR_SLOTS_PER_LAYER = 3;
     private final GpuDevice device;
@@ -252,7 +258,7 @@ final class MetalGraph implements AutoCloseable {
     private void project(GpuCommandEncoder e, GpuBuffer in, Weight w, GpuBuffer out, int m, Epilogue ep, GpuBuffer g, GpuBuffer residual, boolean reconstruct) {
         var shape=GemmF16.Shape.ofTransposedB(m,w.shape.rows(),w.shape.cols(),1,0);
         captureInput(e, w, in, m);
-        if (m == BATCH && reconstruct && directPrefill && w != head && w.safeHalf()) {
+        if (m > RECONSTRUCT_ABOVE_ROWS && reconstruct && directPrefill && w != head && w.safeHalf()) {
             unpack.unpackF16(e, w.shape(), w.data(), directScratch);
             dense.encode(e, in, directScratch, out, shape, ep, null, g, residual);
             return;
