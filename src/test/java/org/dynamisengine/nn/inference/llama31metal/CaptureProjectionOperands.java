@@ -41,7 +41,7 @@ public final class CaptureProjectionOperands {
         int[] ids = tokens(tokens, maxDepth + steps);
         Map<String, List<byte[]>> rows = new LinkedHashMap<>();
         for (int depth : depths) {
-            try (var model = LlamaModel.open(gguf, depth + steps, LlamaModel.PrefillPrecision.ALLOW_FP16_AT_512);
+            try (var model = LlamaModel.open(gguf, depth + steps, LlamaModel.PrefillPrecision.FP16_RECONSTRUCTION);
                  var session = model.session()) {
                 session.prefill(java.util.Arrays.copyOf(ids, depth));
                 model.captureProjections(new MetalGraph.ProjectionCapture() {

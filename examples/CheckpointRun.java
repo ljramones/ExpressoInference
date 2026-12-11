@@ -25,7 +25,7 @@ public final class CheckpointRun {
         if(depth<1 || ids.length!=depth+128 || cycles<1 || !Double.isFinite(duration) || duration<0)
             throw new IllegalArgumentException("Expected a prefix plus 128 advancing tokens and valid timing requests");
         var precision=switch (args[5]) {
-            case "direct" -> LlamaModel.PrefillPrecision.ALLOW_FP16_AT_512;
+            case "direct" -> LlamaModel.PrefillPrecision.FP16_RECONSTRUCTION;
             case "packed" -> LlamaModel.PrefillPrecision.PACKED;
             default -> throw new IllegalArgumentException("Invalid prefill precision");
         };

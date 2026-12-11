@@ -21,7 +21,30 @@ import org.dynamisengine.nn.gpu.primitives.PagedKvCache;
  * The caller owns all returned FP32 logits. Text and token-ID callers use the same inference path.
  */
 public final class LlamaModel implements AutoCloseable {
-    public enum PrefillPrecision { PACKED, ALLOW_FP16_AT_512 }
+    /**
+     * How prompt and append passes of more than 16 rows compute their projections. Passes of 16 rows or fewer always run
+     * the packed SKINNY projections, so decode, verify and short appends are the same under every precision.
+     */
+    public enum PrefillPrecision {
+        /** The packed quantized projections (TILED above 16 rows): a fixed order; fast exact mode's prompt path. */
+        PACKED,
+        /**
+         * FP16 weight reconstruction for passes of 17-512 rows: each finite-half-range layer weight is unpacked to FP16 and
+         * multiplied by the dense FP16 GEMM. The default since 0.2.0 (Phase 2a decision D7); it rounds differently from
+         * {@link #PACKED}, so default-mode output bits differ from 0.1.x. The vocabulary projection stays packed.
+         * @since 0.2.0
+         */
+        FP16_RECONSTRUCTION,
+        /**
+         * The same precision as {@link #FP16_RECONSTRUCTION}, under its 0.1.0 name (which then covered 512-row passes only).
+         * @deprecated since 0.2.0; use {@link #FP16_RECONSTRUCTION}.
+         */
+        @Deprecated(since = "0.2.0")
+        ALLOW_FP16_AT_512;
+
+        /** Whether this precision reconstructs weights to FP16: {@link #FP16_RECONSTRUCTION} and its deprecated alias. */
+        public boolean reconstructs() { return this != PACKED; }
+    }
     /** Wall clock nanoseconds. The phase counters are contained in totalReadyNs. */
     public record LoadTimes(long totalReadyNs, long ggufOpenAndValidationNs, long matrixRepackNs,
                             long uploadAndWaitNs, long reconstructionRangeNs) {}
@@ -58,7 +81,7 @@ public final class LlamaModel implements AutoCloseable {
     private LlamaTokenizer tokenizer;
 
     public static LlamaModel open(Path gguf, int capacity) throws IOException {
-        return open(gguf, capacity, PrefillPrecision.PACKED);
+        return open(gguf, capacity, PrefillPrecision.FP16_RECONSTRUCTION);
     }
 
     public static LlamaModel open(Path gguf, int capacity, PrefillPrecision precision) throws IOException {
@@ -73,7 +96,7 @@ public final class LlamaModel implements AutoCloseable {
                     .flatMap(provider -> provider.adapters().stream()).filter(a -> a.name().equals("Apple M4 Max"))
                     .findFirst().orElseThrow(() -> new UnsupportedOperationException("This adapter requires native Apple M4 Max Metal"));
             device = adapter.open();
-            boolean allow = precision == PrefillPrecision.ALLOW_FP16_AT_512;
+            boolean allow = precision.reconstructs();
             var graph = new MetalGraph(device, file, capacity, allow);
             graph.prefillReconstruction(allow);
             var times = new LoadTimes(System.nanoTime()-start, openNs, graph.repackNs(), graph.uploadNs(), graph.rangeNs());
@@ -157,7 +180,7 @@ public final class LlamaModel implements AutoCloseable {
     public synchronized void profileDispatches(boolean enabled) { requireOpen(); graph.profileDispatches(enabled); }
     /** Phase 2a instrument: projection input capture (package-private; null switches it off). */
     synchronized void captureProjections(MetalGraph.ProjectionCapture capture) { requireOpen(); graph.captureProjections(capture); }
-    /** Number of immutable weight matrices qualified for the optional reconstructed 512-row prefill. */
+    /** Number of immutable weight matrices qualified for FP16 reconstruction (passes of 17-512 rows); 0 under PACKED. */
     public synchronized int reconstructionWeightCount() { requireOpen(); return graph.directWeights(); }
     public synchronized LlamaTokenizer tokenizer() {
         requireOpen();
@@ -179,7 +202,7 @@ public final class LlamaModel implements AutoCloseable {
 
     private void checkPrecision(PrefillPrecision precision) {
         Objects.requireNonNull(precision);
-        if (precision == PrefillPrecision.ALLOW_FP16_AT_512 && precision != loadPrecision) {
+        if (precision.reconstructs() && !loadPrecision.reconstructs()) {
             throw new IllegalArgumentException("This model was opened for packed weights only");
         }
     }
@@ -446,7 +469,7 @@ public final class LlamaModel implements AutoCloseable {
                 while(next<rows.length && rows[next]<offset+count) next++;
                 int[] local=new int[next-first];
                 for (int j=0;j<local.length;j++) local[j]=rows[first+j]-offset;
-                var result=graph.append(target, ids, offset, count, local, precision == PrefillPrecision.ALLOW_FP16_AT_512);
+                var result=graph.append(target, ids, offset, count, local, precision.reconstructs());
                 System.arraycopy(result,0,outputs,first,local.length);
             }
             return outputs;

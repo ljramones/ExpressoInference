@@ -14,7 +14,7 @@ class PackedQuestionsHardwareTest {
     @Test void cancellingAnIngestedQuestionLeavesItsPartialPageAndSiblingUsable() throws Exception {
         var file = Path.of(System.getProperty("nnjava.test.gguf"));
         var precision = LlamaModel.PrefillPrecision.PACKED;
-        try (var model = LlamaModel.open(file, 1024, LlamaModel.PrefillPrecision.ALLOW_FP16_AT_512);
+        try (var model = LlamaModel.open(file, 1024, LlamaModel.PrefillPrecision.FP16_RECONSTRUCTION);
              var prefix = model.session()) {
             int[] common = new int[61];
             Arrays.fill(common, 45);
@@ -44,7 +44,7 @@ class PackedQuestionsHardwareTest {
                 for (int user = 0; user < 4; user++) {
                     int[] question = new int[129];
                     for (int i = 0; i < question.length; i++) question[i] = 90 + user * 83 + i;
-                    var policy = user % 2 == 0 ? LlamaModel.PrefillPrecision.ALLOW_FP16_AT_512 : precision;
+                    var policy = user % 2 == 0 ? LlamaModel.PrefillPrecision.FP16_RECONSTRUCTION : precision;
                     try (var ref = prefix.fork(policy)) {
                         expected.add(ref.prefill(question));
                     }
