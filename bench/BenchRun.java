@@ -17,7 +17,7 @@ import org.dynamisengine.nn.inference.llama31metal.LlamaModel;
  * One benchmark run at one depth through the public API, in a fresh JVM: load, an untimed warm-up (a short prompt
  * before the timed prompt, and one full decode cycle at this depth after it), prompt processing from an empty context, teacher-forced decode cycles from the
  * resident prefix, sampled generation cycles, and optionally one profiled decode cycle. Writes summary.json, steps.csv, generation.csv, logits at the probe positions and, when
- * profiled, dispatch-profile.csv. PRECISION is packed (the API default) or direct (FP16-reconstructed 512-row prefill,
+ * profiled, dispatch-profile.csv. PRECISION is packed (the API default) or direct (FP16-reconstructed prefill passes of 17-512 rows,
  * as the accuracy gates use); it changes prompt processing only. Usage:
  * BenchRun GGUF TOKENS.csv DEPTH DECODE-TOKENS CYCLES GENERATION-CYCLES PRECISION OUTPUT [profile]
  */
