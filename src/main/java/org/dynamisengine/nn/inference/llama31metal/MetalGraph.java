@@ -20,15 +20,17 @@ final class MetalGraph implements AutoCloseable {
     private static final GemmF16.Shape FFN_DECODE = GemmF16.Shape.ofTransposedB(1, F, D, 1, 0);
     private static final Duration TIMEOUT = Duration.ofMinutes(4);
     /**
-     * Phase 2a W2 opt-in: {@code -Dexpresso.attention=c24} runs contract v2's C2.4 decode attention
-     * ({@link DecodeAttention}) for every pass of at most {@value #C24_ROWS} rows; {@code f16} (the default) keeps
-     * {@link AttentionF16}. Larger passes always use AttentionF16.
+     * Contract v2's C2.4 decode attention ({@link DecodeAttention}) runs every pass of at most {@value #C24_ROWS} rows by
+     * default (Phase 2a W5). {@code -Dexpresso.attention=c24} requires it (failing where the device lacks it);
+     * {@code f16} keeps {@link AttentionF16}, the 0.1.x kernel. The default falls back to AttentionF16 where the device
+     * lacks C2.4 ({@link #attentionMode()} says which runs).
      */
     static final String ATTENTION_PROPERTY = "expresso.attention";
     /**
-     * Phase 2a W3 opt-in: {@code -Dexpresso.prefill=c25} runs contract v2's C2.5 default-mode prefill attention
-     * ({@link PrefillAttention}, MLX's kernel adapted) for every pass of more than {@value #C24_ROWS} rows; {@code f16}
-     * (the default) keeps {@link AttentionF16}.
+     * Contract v2's C2.5 default-mode prefill attention ({@link PrefillAttention}, MLX's kernel adapted) runs prefill-form
+     * segments of more than {@value #C25_ABOVE_ROWS} rows by default (Phase 2a W5). {@code -Dexpresso.prefill=c25}
+     * requires it; {@code f16} keeps {@link AttentionF16}. The default falls back to AttentionF16 where the device lacks
+     * C2.5 ({@link #prefillMode()}).
      */
     static final String PREFILL_PROPERTY = "expresso.prefill";
     static final int C24_ROWS = 16;
@@ -180,27 +182,31 @@ final class MetalGraph implements AutoCloseable {
         if (decodeAttention != null) decodePartials = buffer(decodeAttention.partialsBytes(H, C24_ROWS, HD));
     }
 
-    /** The C2.4 decode attention when {@value #ATTENTION_PROPERTY} opts in, else null. */
+    /** C2.4 decode attention unless {@value #ATTENTION_PROPERTY} is f16 (null), or the device lacks it by default. */
     private static DecodeAttention decodeAttention(GpuDevice device) {
-        String mode = System.getProperty(ATTENTION_PROPERTY, "f16");
+        String mode = System.getProperty(ATTENTION_PROPERTY, "default");
         if (mode.equals("f16")) return null;
-        if (!mode.equals("c24")) throw new IllegalArgumentException(ATTENTION_PROPERTY + " must be f16 or c24: " + mode);
+        if (!mode.equals("c24") && !mode.equals("default"))
+            throw new IllegalArgumentException(ATTENTION_PROPERTY + " must be f16 or c24: " + mode);
         var c24 = DecodeAttention.create(device);
         if (!c24.supported()) {
             c24.close();
+            if (mode.equals("default")) return null;
             throw new UnsupportedOperationException("C2.4 decode attention is not supported on " + device.adapter().name());
         }
         return c24;
     }
 
-    /** C2.5's default-mode prefill attention when {@value #PREFILL_PROPERTY} opts in, else null. */
+    /** C2.5 prefill attention unless {@value #PREFILL_PROPERTY} is f16 (null), or the device lacks it by default. */
     private static PrefillAttention prefillAttention(GpuDevice device) {
-        String mode = System.getProperty(PREFILL_PROPERTY, "f16");
+        String mode = System.getProperty(PREFILL_PROPERTY, "default");
         if (mode.equals("f16")) return null;
-        if (!mode.equals("c25")) throw new IllegalArgumentException(PREFILL_PROPERTY + " must be f16 or c25: " + mode);
+        if (!mode.equals("c25") && !mode.equals("default"))
+            throw new IllegalArgumentException(PREFILL_PROPERTY + " must be f16 or c25: " + mode);
         var c25 = PrefillAttention.create(device);
         if (!c25.supported()) {
             c25.close();
+            if (mode.equals("default")) return null;
             throw new UnsupportedOperationException("C2.5 prefill attention is not supported on " + device.adapter().name());
         }
         return c25;

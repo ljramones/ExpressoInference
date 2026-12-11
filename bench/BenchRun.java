@@ -53,8 +53,8 @@ public final class BenchRun {
         summary.put("depth", depth);
         summary.put("decode_tokens", decode);
         summary.put("prefill_precision", args[6]);
-        summary.put("attention", System.getProperty("expresso.attention", "f16"));   // Phase 2a W2 opt-in (MetalGraph)
-        summary.put("prefill", System.getProperty("expresso.prefill", "f16"));   // Phase 2a W3 opt-in (MetalGraph)
+        summary.put("attention", System.getProperty("expresso.attention", "default"));   // C2.4 by default since W5 (MetalGraph)
+        summary.put("prefill", System.getProperty("expresso.prefill", "default"));   // C2.5 by default since W5 (MetalGraph)
         long opening = System.nanoTime();
         try (var model = LlamaModel.open(gguf, depth + extra, precision)) {
             var load = model.loadTimes();

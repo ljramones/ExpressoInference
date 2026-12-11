@@ -182,6 +182,13 @@ public final class LlamaModel implements AutoCloseable {
     synchronized void captureProjections(MetalGraph.ProjectionCapture capture) { requireOpen(); graph.captureProjections(capture); }
     /** Number of immutable weight matrices qualified for FP16 reconstruction (passes of 17-512 rows); 0 under PACKED. */
     public synchronized int reconstructionWeightCount() { requireOpen(); return graph.directWeights(); }
+
+    /**
+     * The attention kernels this model runs: {@code "decode=c24, prefill=c25"} by default (contract v2, 0.2.0), with
+     * {@code f16} where {@code -Dexpresso.attention} / {@code -Dexpresso.prefill} select AttentionF16 or the device lacks
+     * the contract v2 kernel.
+     */
+    public synchronized String attentionKernels() { requireOpen(); return "decode=" + graph.attentionMode() + ", prefill=" + graph.prefillMode(); }
     public synchronized LlamaTokenizer tokenizer() {
         requireOpen();
         if (tokenizer == null) tokenizer = LlamaTokenizer.from(file);
