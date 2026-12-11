@@ -4,6 +4,16 @@ ExpressoInference is a standalone Java 25 inference engine. It runs the Llama 3.
 
 The engine has no dependency on the NNJava framework, its training stack or NNJavaBridge. Applications that build or train models with NNJava can use the optional [NNJavaBridge](https://github.com/ljramones/NNJavaBridge) adapter. This repository was split out of NNJava; [docs/provenance.md](docs/provenance.md) records the source commit and history, and [docs/migration.md](docs/migration.md) lists the changes for callers of the former `nnjava-gguf-metal` module.
 
+## Architecture
+
+### Repositories
+
+<img src="docs/images/inference-stack.png" width="640" alt="How the repositories relate: NNJavaBridge connects NNJava models to the ExpressoInference engine; ExpressoInference runs on DynamisMLKernels (quantized GEMV, decode attention, prefill attention, sampler), which uses Vectrix and runs on DynamisGPU; NNJava builds on Vectrix; DynamisGPU targets Metal (the M4 Max production path) and Vulkan (MoltenVK, lavapipe in CI)">
+
+### Request flow
+
+![How a request moves through ExpressoInference: CPU tokenizer and prefill chunking, a GPU forward pass of 1 to 512 rows through all 32 layers (RMSNorm, Q/K/V projections, RoPE, KV write and attention, O projection, RMSNorm, fused up/gate SwiGLU, down projection, then the final RMSNorm and LM head), the CPU sampler and stop check, with each generated token fed back as one decode row](docs/images/inference-engine.png)
+
 ## Requirements
 
 - **macOS 15 or later.** This is a minimum, not a recommendation. macOS 15 is the first release in which Metal's compiler lets floating-point contraction be switched off, and the engine's bit-exact, reproducible results depend on that: kernels compile in safe math mode with `fp contract(off)`. Older macOS is not supported, and there is no degraded mode.
