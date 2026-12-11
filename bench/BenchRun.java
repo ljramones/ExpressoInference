@@ -68,7 +68,20 @@ public final class BenchRun {
                 session.decode(ids[Math.min(depth, 512)]);
                 session.truncate(0);
                 long start = System.nanoTime();
-                float[] last = session.prefill(prefix);
+                // Bit check (Larry's re-gate verdict rule, 2026-12-10): -Dbench.prefillPass=N prefills the prefix in
+                // passes of at most N rows, so arms that differ only above N rows reach the same KV bit for bit.
+                int pass = Integer.getInteger("bench.prefillPass", 0);
+                float[] last;
+                if (pass <= 0) last = session.prefill(prefix);
+                else {
+                    float[] tail = null;
+                    for (int o = 0; o < depth; o += pass) {
+                        int[] part = Arrays.copyOfRange(prefix, o, Math.min(depth, o + pass));
+                        if (o + pass >= depth) tail = session.append(part, part.length - 1)[0];
+                        else session.append(part);
+                    }
+                    last = tail;
+                }
                 long prefillNs = System.nanoTime() - start;
                 summary.put("prompt", Map.of("tokens", depth, "wall_ms", ms(prefillNs), "tok_s", depth * 1e9 / prefillNs));
                 var probes = new TreeMap<Integer, String>();
@@ -110,6 +123,20 @@ public final class BenchRun {
                                 "max_ms", ms(times.get(times.size() - 1)), "rows_per_s", k * 1e9 / median, "reps", reps));
                     }
                     summary.put("appends", appends);
+                    // -Dbench.appendDump=true: SHA-256 of the logits of each append's last row (the arms' bit check)
+                    if (Boolean.getBoolean("bench.appendDump")) {
+                        var hashes = new LinkedHashMap<String, Object>();
+                        for (int k : appendRows) {
+                            session.truncate(depth);
+                            float[] logits = session.append(Arrays.copyOfRange(ids, depth, depth + k), k - 1)[0];
+                            var bb = java.nio.ByteBuffer.allocate(4 * logits.length).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                            for (float f : logits) bb.putInt(Float.floatToRawIntBits(f));
+                            var digest = java.security.MessageDigest.getInstance("SHA-256").digest(bb.array());
+                            hashes.put(String.valueOf(k), java.util.HexFormat.of().formatHex(digest));
+                        }
+                        session.truncate(depth);
+                        summary.put("append_logits_sha256", hashes);
+                    }
                 }
 
                 try (var steps = Files.newBufferedWriter(out.resolve("steps.csv"))) {
