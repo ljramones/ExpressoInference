@@ -54,9 +54,15 @@ final class MetalGraph implements AutoCloseable {
     private final Rope rope;
     private final Cast cast;
     private final QuantizedGemm quant, headGemm;
+    /**
+     * C2.2: every pass of at most {@value #C24_ROWS} rows runs C2.1 SKINNY. The device profile's own crossover runs TILED from
+     * 14 rows for wide Q6_K weights (ffn_down), which changes those rows' bits; this pins SKINNY for them.
+     */
+    private final QuantizedGemm skinny;
     private final AttentionF16 attention;
     private final DecodeAttention decodeAttention;
     private final PrefillAttention prefillAttention;
+    private final Sampler sampler;
     private GpuBuffer decodePartials;
     private final PagedKvCache cache;
     private final Rope.Table ropeTable;
@@ -64,7 +70,7 @@ final class MetalGraph implements AutoCloseable {
     private final Layer[] layers = new Layer[32];
     private final Weight head;
     private final float epsilon;
-    private final GpuBuffer freq, finalNorm, logits, x0, x1, norm, q, k, v, qr, kr, heads, attnOutput, tokenOutput, mid, up, gate, positions;
+    private final GpuBuffer freq, finalNorm, logits, token, x0, x1, norm, q, k, v, qr, kr, heads, attnOutput, tokenOutput, mid, up, gate, positions;
     private long repackNs, uploadNs, rangeNs;
     private final boolean allowReconstruction;
     private int eligibleProjections;
@@ -146,9 +152,11 @@ final class MetalGraph implements AutoCloseable {
         cast = Cast.create(device);
         quant = QuantizedGemm.createForFixedDispatches(device, GemmF16.Input.FP16, Precision.FP16);
         headGemm = QuantizedGemm.create(device, GemmF16.Input.FP16, Precision.FP32);
+        skinny = QuantizedGemm.create(device, QuantizedGemm.Algorithm.SKINNY, GemmF16.Input.FP16, Precision.FP16);
         attention = AttentionF16.create(device, Precision.FP16);
         decodeAttention = decodeAttention(device);
         prefillAttention = prefillAttention(device);
+        sampler = Sampler.create(device);
         cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(capacity, PAGE)));
         float[] factors = file.floats("rope_freqs.weight");
         if (factors.length != HD / 2) throw new IllegalArgumentException("RoPE factor count");
@@ -174,6 +182,7 @@ final class MetalGraph implements AutoCloseable {
         finalNorm=vector("output_norm.weight");
         head=weight("output.weight",VOCAB,D);
         logits=buffer(4L*VOCAB);
+        token=buffer(16);
         positions=buffer(4L*BATCH);
         x0=activation(D); x1=activation(D); norm=activation(D);
         q=activation(D); k=activation(KD); v=activation(KD); qr=activation(D); kr=activation(KD);
@@ -269,7 +278,9 @@ final class MetalGraph implements AutoCloseable {
             dense.encode(e, in, directScratch, out, shape, ep, null, g, residual);
             return;
         }
-        (w==head ? headGemm : quant).encode(e,in,w.shape,w.data,out,shape,ep,null,g,residual);
+        var gemm = w==head ? headGemm : quant;
+        if (m <= C24_ROWS && w != head && quant.algorithm(shape, w.shape()) != QuantizedGemm.Algorithm.SKINNY) gemm = skinny;
+        gemm.encode(e,in,w.shape,w.data,out,shape,ep,null,g,residual);
     }
     private record Rows(PagedKvCache.Sequence sequence, int start, int offset, int count) {}
 
@@ -375,6 +386,21 @@ final class MetalGraph implements AutoCloseable {
 
     /** The session layer validates token IDs, positions and capacity before submitting. */
     float[][] append(List<Input> inputs, int[] outputs, boolean reconstruct) {
+        return run(inputs, outputs, reconstruct, null).logits();
+    }
+
+    /**
+     * Appends one segment and draws the next token on the device (C2.7): the last row's logits stay on the GPU, and only
+     * the token is read back. The draw is keyed on the absolute position of the token drawn (the sequence length after
+     * the append).
+     */
+    int appendAndDraw(PagedKvCache.Sequence seq, int[] ids, int offset, int count, Sampler.Settings settings, boolean reconstruct) {
+        return run(List.of(new Input(seq, ids, offset, count)), new int[] {count - 1}, reconstruct, settings).token();
+    }
+
+    private record Outcome(float[][] logits, int token) {}
+
+    private Outcome run(List<Input> inputs, int[] outputs, boolean reconstruct, Sampler.Settings draw) {
         long started = System.nanoTime();
         int count = 0;
         var segments = new ArrayList<Rows>(inputs.size());
@@ -394,7 +420,8 @@ final class MetalGraph implements AutoCloseable {
                 pos.putInt(segment.sequence().tokens()+i);
             }
         }
-        var result = new float[outputs.length][];
+        var result = new float[draw == null ? outputs.length : 0][];
+        int drawnToken = -1;
         captured.clear();
         try (var e = device.encoder()) {
             boolean profiled = profileDispatches;
@@ -407,13 +434,21 @@ final class MetalGraph implements AutoCloseable {
             highWaterPages = Math.max(highWaterPages, kv.pages() - kv.free());
             var errors = count == 1 ? e.batchErrors(layers.length * ERROR_SLOTS_PER_LAYER) : null;
             for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, errors, reconstruct);
-            var reads = new GpuReadback[outputs.length];
+            var reads = new GpuReadback[draw == null ? outputs.length : 0];
+            GpuReadback drawn = null;
             for (int j=0; j<outputs.length; j++) {
                 try (var row = x0.slice(2L * D * outputs[j], 2L * D)) {
                     norms.encode(e, Norms.Kind.RMS, row, null, null, finalNorm, null, norm, Norms.Shape.of(1,D,epsilon));
                 }
                 project(e, norm, head, logits, 1, Epilogue.NONE, null, null,reconstruct);
-                reads[j] = e.download(logits);
+                if (draw == null) {
+                    reads[j] = e.download(logits);
+                } else {
+                    var last = segments.getLast();
+                    int position = last.start() + last.count();   // the drawn token's absolute position
+                    sampler.encode(e, logits, token, Sampler.Shape.of(1, VOCAB), List.of(new Sampler.Draw(draw, position)));
+                    try (var t = token.slice(0, 4)) { drawn = e.download(t); }
+                }
             }
             try (var submission = device.queue().submit(e)) {
                 await(submission);
@@ -422,6 +457,7 @@ final class MetalGraph implements AutoCloseable {
                     result[j] = new float[VOCAB];
                     ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
                 }
+                if (drawn != null) drawnToken = ByteBuffer.wrap(drawn.bytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
                 long gpuNs = submission.gpuTime().map(Duration::toNanos).orElse(-1L);
                 var dispatches = profiled ? submission.dispatchTimings().stream()
                         .map(d -> new LlamaModel.DispatchTime(d.label() == null ? "" : d.label(), d.time().toNanos())).toList()
@@ -429,14 +465,15 @@ final class MetalGraph implements AutoCloseable {
                 lastStep = new LlamaModel.StepTiming(count, outputs.length, System.nanoTime() - started, gpuNs, dispatches);
             }
         }
-        return result;
+        return new Outcome(result, drawnToken);
     }
     @Override public void close() {
         if (dense != null) dense.close();
         if (unpack != null) unpack.close();
         if (decodeAttention != null) decodeAttention.close();
         if (prefillAttention != null) prefillAttention.close();
-        cache.close(); attention.close(); quant.close(); headGemm.close(); cast.close(); rope.close(); norms.close();
+        sampler.close();
+        cache.close(); attention.close(); quant.close(); skinny.close(); headGemm.close(); cast.close(); rope.close(); norms.close();
         for (var b:buffers.reversed()) b.close();
     }
 }
