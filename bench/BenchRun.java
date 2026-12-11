@@ -17,8 +17,9 @@ import org.dynamisengine.nn.inference.llama31metal.LlamaModel;
  * One benchmark run at one depth through the public API, in a fresh JVM: load, an untimed warm-up (a short prompt
  * before the timed prompt, and one full decode cycle at this depth after it), prompt processing from an empty context, teacher-forced decode cycles from the
  * resident prefix, sampled generation cycles, and optionally one profiled decode cycle. Writes summary.json, steps.csv, generation.csv, logits at the probe positions and, when
- * profiled, dispatch-profile.csv. PRECISION is packed (the API default) or direct (FP16-reconstructed prefill passes of 17-512 rows,
- * as the accuracy gates use); it changes prompt processing only. Usage:
+ * profiled, dispatch-profile.csv. PRECISION is direct (FP16-reconstructed prefill passes of 17-512 rows: the API default
+ * since 0.2.0, as the accuracy gates use) or packed (the fixed-order packed projections, fast exact mode's prompt path);
+ * it changes prompt processing only. Usage:
  * BenchRun GGUF TOKENS.csv DEPTH DECODE-TOKENS CYCLES GENERATION-CYCLES PRECISION OUTPUT [profile]
  */
 public final class BenchRun {
@@ -29,7 +30,7 @@ public final class BenchRun {
         int depth = Integer.parseInt(args[2]), decode = Integer.parseInt(args[3]);
         int cycles = Integer.parseInt(args[4]), generationCycles = Integer.parseInt(args[5]);
         var precision = switch (args[6]) {
-            case "direct" -> LlamaModel.PrefillPrecision.ALLOW_FP16_AT_512;
+            case "direct" -> LlamaModel.PrefillPrecision.FP16_RECONSTRUCTION;
             case "packed" -> LlamaModel.PrefillPrecision.PACKED;
             default -> throw new IllegalArgumentException("precision must be packed or direct");
         };

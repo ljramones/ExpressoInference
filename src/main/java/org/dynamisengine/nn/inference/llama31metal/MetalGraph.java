@@ -39,7 +39,7 @@ final class MetalGraph implements AutoCloseable {
      */
     static final int C25_ABOVE_ROWS = 48;
     /**
-     * Under {@code ALLOW_FP16_AT_512}, prefill-form passes of more than this many rows reconstruct each eligible layer
+     * Under FP16 reconstruction (the default prefill precision since 0.2.0, decision D7), prefill-form passes of more than this many rows reconstruct each eligible layer
      * weight to FP16 and run the dense GEMM (Larry's decision D6, 2026-12-11: C2.2's default tier, 17-512 rows; it was
      * 512-row passes only). Passes of at most 16 rows stay on SKINNY (C2.1), and the packed precision keeps TILED.
      */
