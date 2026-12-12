@@ -10,7 +10,9 @@ run() {  # depth label
   n=$((n+1)); sleep 90; d=$O/$(printf %02d $n)-$2-$1; mkdir -p $d
   echo "$(date +%H:%M:%S) start $d $(pmset -g batt | head -1 | cut -c15-) powermode=$(pmset -g | awk '/powermode/{print $2}') ci=$(/usr/bin/pgrep -f 'bin/Runner[.]Worker' | wc -l | tr -d ' ')" >> $O/runs.txt
   python3 $E/scripts/with-benchmark-lock.py -- java --enable-native-access=ALL-UNNAMED -Xmx10g -cp "$CP" BenchRun $M $E/bench/fixtures/tokens-32k.csv $1 128 4 2 direct $d > $d/stdout.log 2> $d/stderr.log
-  echo "$(date +%H:%M:%S) exit=$?" >> $O/runs.txt
+  # 2026-12-12: exit status captured before the $(date) substitution, which reset it to 0. The 16 exit=0
+  # lines in runs.txt came from that bug; each run's own BENCH_COMPLETE and summary.json confirm it completed.
+  rc=$?; echo "$(date +%H:%M:%S) exit=$rc" >> $O/runs.txt
 }
 for pair in A B B A A B B A; do
   if [ $pair = A ]; then run 4096 A-before; else run 32768 B-before; fi

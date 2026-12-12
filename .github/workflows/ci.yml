@@ -18,15 +18,14 @@ jobs:
           java-version: '25'
       - name: Install the verified runtime bundles
         run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
-      - name: Build DynamisMLKernels at the pinned commit (Phase 2a; dropped at W6)
-        run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-pinned-kernels.sh
       - name: Verify
         run: mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" clean verify
 
   metal:
     # Real-checkpoint checks on the 40-core M4 Max runner. Never runs code from forks on the self-hosted machine.
     # Repository variables: EXPRESSO_GGUF (Llama 3.1 8B Instruct Q4_K_M, SHA-256 667b0c19...) and EXPRESSO_FIXTURES
-    # (directory with 4k/ llama.cpp reference logits and tokens, 4k-engine/ frozen engine capture, tokenizer-oracle/).
+    # (directory with 4k/ llama.cpp reference logits and tokens, 4k-engine/ the 0.1.x frozen capture, 4k-engine-v2/ the
+    # contract v2 capture (Phase 2a W7), tokenizer-oracle/).
     needs: verify
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [ self-hosted, macOS, ARM64, metal ]
@@ -41,8 +40,6 @@ jobs:
           java-version: '25'
       - name: Install the verified runtime bundles
         run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
-      - name: Build DynamisMLKernels at the pinned commit (Phase 2a; dropped at W6)
-        run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-pinned-kernels.sh
       - name: Tests including the real-checkpoint hardware test
         run: |
           python3 scripts/with-benchmark-lock.py -- mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" \
@@ -53,15 +50,13 @@ jobs:
         run: |
           java -cp "target/classes:target/test-classes:$(cat target/runtime-cp.txt)" \
             org.dynamisengine.nn.inference.llama31metal.TokenizerParity "$GGUF" "$FIXTURES/tokenizer-oracle"
-      # Contract v2 (Phase 2a) changes summation orders, so while DynamisMLKernels is pinned the engine can't equal the
-      # 0.1.x capture byte for byte: the llama.cpp gates alone apply until W7 freezes the new capture.
-      - name: 4K logit gates (and byte equality with the qualified capture, outside the Phase 2a pin)
+      # Contract v2 changed summation orders, so 0.2.0 is compared byte for byte with the contract v2 capture
+      # (4k-engine-v2), not the 0.1.x one (4k-engine), which stays for 0.1.x branches.
+      - name: 4K logit gates and byte equality with the contract v2 capture
         run: |
-          capture=()
-          [[ -f .github/scripts/kernels-pin ]] || capture=(--runner-reference "$FIXTURES/4k-engine")
           python3 scripts/with-benchmark-lock.py -- python3 scripts/checkpoint.py --model "$GGUF" \
             --tokens "$FIXTURES/4k/tokens.csv" --depth 4096 --precision direct --reference "$FIXTURES/4k" \
-            "${capture[@]}" --out "$RUNNER_TEMP/ctx4k" --cycles 1 --generation-cycles 1
+            --runner-reference "$FIXTURES/4k-engine-v2" --out "$RUNNER_TEMP/ctx4k" --cycles 1 --generation-cycles 1
       - name: 4K logit gates with AttentionF16, the 0.1.x attention (-Dexpresso.attention=f16 -Dexpresso.prefill=f16)
         env:
           JAVA_TOOL_OPTIONS: -Dexpresso.attention=f16 -Dexpresso.prefill=f16

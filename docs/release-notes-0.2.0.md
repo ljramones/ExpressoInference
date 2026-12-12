@@ -1,6 +1,6 @@
-# ExpressoInference 0.2.0 (draft)
+# ExpressoInference 0.2.0
 
-Draft, filled in as Phase 2a lands: DynamisMLKernels 0.2.0 (contract v2) and its re-qualification. Not released.
+Phase 2a: the engine on DynamisMLKernels 0.2.0 (contract v2) and DynamisGPU 2.1.0. Outputs no longer depend on how many tokens share a pass (up to 16) or on what else runs; fast exact mode gives the same bits on every device; generation samples on the device. Requires DynamisMLKernels 0.2.0, DynamisGPU 2.1.0 and Vectrix 5.0.0.
 
 ## Behaviour changes to check
 

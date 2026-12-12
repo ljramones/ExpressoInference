@@ -37,18 +37,28 @@ def compare(a,b):
                 passed=ab<=1 and rms<=.15 and kl<=.01 and ta[0] in tb[:5] and tb[0] in ta[:5])
 
 
+class MissingInput(Exception):
+    """A gate input file that doesn't exist: never a logit difference, never skipped."""
+
+
+def require(path,what):
+    if not path.is_file():
+        raise MissingInput(f'Missing {what}: {path} (an absent file, not a logit difference)')
+    return path
+
+
 def score_capture(a):
     report={}
     required={a.depth-1,a.depth,a.depth+63,a.depth+64,a.depth+127}
     extra={0,63,64,511} if a.depth==4096 else set()
+    # Every position is checked against every input given; an absent file stops the gate with its own message.
     for pos in sorted(required|extra):
         name=f'logits-{pos}.f32'
-        data=(a.out/name).read_bytes()
+        data=require(a.out/name,'engine logits from this run').read_bytes()
         row=dict(result_sha256=sha256(data).hexdigest())
-        if pos in required or (a.reference/name).is_file():
-            row.update(compare(logits(a.reference/name),logits(a.out/name)))
-        if a.runner_reference and (pos in required or (a.runner_reference/name).is_file()):
-            row['runner_bit_identical']=data==(a.runner_reference/name).read_bytes()
+        row.update(compare(logits(require(a.reference/name,'llama.cpp reference logits')),logits(a.out/name)))
+        if a.runner_reference:
+            row['runner_bit_identical']=data==require(a.runner_reference/name,'engine capture logits').read_bytes()
         if len(row)>1:
             report[str(pos)]=row
     (a.out/'agreement.json').write_text(json.dumps(report,indent=2)+'\n')

@@ -18,5 +18,5 @@ install_bundle() {
 mkdir -p "$repository"
 install_bundle dynamis-parent dynamis-parent 1.0.1 255cb2855ca4829ac965c10b99d61c046fd1b9b4b0f46ddaaade1c54ed761bff
 install_bundle vectrix vectrix 5.0.0 b68f1539d3c6d378c284ad8fdbdb80ebe1d355f149e194656d60b039878902c2
-install_bundle DynamisGPU dynamisgpu 2.0.0 d067e34a94709a59e8fcbb2c49088a8c465ac789c17f8bc57d47161d7ac70ab0
-# DynamisMLKernels: built from a pinned commit during Phase 2a (install-pinned-kernels.sh); its 0.2.0 bundle returns here at W6.
+install_bundle DynamisGPU dynamisgpu 2.1.0 19936979a8ec5efbef1b7175d545c3e0a5555b5527296d3f5164f8800e99eed1
+install_bundle DynamisMLKernels dynamis-ml-kernels 0.2.0 47d4c9339867466f9cd290ce935db215cc2c09f25e2ae3ddea209ceee2e5ff4c
