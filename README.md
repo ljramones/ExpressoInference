@@ -36,23 +36,23 @@ The engine is built from scratch in Java: its own GPU runtime over Metal and Vul
 
 | Artifact | Coordinate |
 |---|---|
-| Engine | `org.dynamisengine:expresso-inference:0.1.0` (GitHub release [`v0.1.0`](https://github.com/ljramones/ExpressoInference/releases/tag/v0.1.0); [release notes](docs/release-notes-0.1.0.md)) |
+| Engine | `org.dynamisengine:expresso-inference:0.2.0` (GitHub release [`v0.2.0`](https://github.com/ljramones/ExpressoInference/releases/tag/v0.2.0); [release notes](docs/release-notes-0.2.0.md); 0.1.0: [notes](docs/release-notes-0.1.0.md)) |
 | JPMS automatic module | `org.dynamisengine.expresso.inference` |
 | Java package | `org.dynamisengine.nn.inference.llama31metal` (unchanged from NNJava) |
 
-A consumer declares only the engine. Maven resolves the runtime transitively. Install the runtime bundles first (as `.github/scripts/install-bundles.sh` does), then the engine's bundle from the GitHub release: `sh install.sh` inside `expresso-inference-0.1.0-maven.zip`, after checking its SHA-256 against the release's `SHA256SUMS`.
+A consumer declares only the engine. Maven resolves the runtime transitively. Install the runtime bundles first (as `.github/scripts/install-bundles.sh` does), then the engine's bundle from the GitHub release: `sh install.sh` inside `expresso-inference-0.2.0-maven.zip`, after checking its SHA-256 against the release's `SHA256SUMS`.
 
 | Runtime dependency | Version | Source |
 |---|---|---|
-| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | `0.1.1` | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.1.1` (LLM kernels shared with NNJava) |
-| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | `2.0.0` | DynamisGPU GitHub release `v2.0.0`; qualification in [docs/runtime.md](docs/runtime.md) |
+| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | `0.2.0` | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.2.0` (LLM kernels shared with NNJava) |
+| `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | `2.1.0` | DynamisGPU GitHub release `v2.1.0`; qualification in [docs/runtime.md](docs/runtime.md) |
 | `org.dynamisengine:vectrix-core` | `5.0.0` | Vectrix GitHub release `v5.0.0` |
 
 ```xml
 <dependency>
   <groupId>org.dynamisengine</groupId>
   <artifactId>expresso-inference</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
@@ -68,11 +68,10 @@ Run with `--enable-native-access=ALL-UNNAMED`. The Metal bridge is a native libr
 
 ## Build
 
-DynamisGPU, Vectrix and the shared `dynamis-parent` POM are published as GitHub release bundles in Maven repository layout. The install script downloads them, verifies their SHA-256 and installs them, as CI does. During Phase 2a (contract v2), DynamisMLKernels is built from the commit in `.github/scripts/kernels-pin` instead and installed locally as `0.2.0-SNAPSHOT`; nothing is published. The pin moves as the Phase 2a work packages land and is dropped when DynamisMLKernels 0.2.0 is released:
+DynamisMLKernels, DynamisGPU, Vectrix and the shared `dynamis-parent` POM are published as GitHub release bundles in Maven repository layout. The install script downloads them, verifies their SHA-256 and installs them, as CI does:
 
 ```sh
 MAVEN_REPOSITORY=~/.m2/repository .github/scripts/install-bundles.sh
-MAVEN_REPOSITORY=~/.m2/repository .github/scripts/install-pinned-kernels.sh
 mvn clean verify
 ```
 
@@ -84,7 +83,7 @@ After packaging, the public text example runs from this directory:
 
 ```sh
 mvn package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-cp.txt
-EXPRESSO_CP="target/expresso-inference-0.1.0.jar:$(cat target/runtime-cp.txt)"
+EXPRESSO_CP="target/expresso-inference-0.2.0.jar:$(cat target/runtime-cp.txt)"
 java --enable-native-access=ALL-UNNAMED -cp "$EXPRESSO_CP" examples/Generate.java "$GGUF" "The largest planet is"
 ```
 
