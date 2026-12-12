@@ -2,6 +2,16 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
+### 2026-12-12: A `$(date)` in a driver's status line reset `$?` to 0 (method lesson)
+- Evidence: `cmd; echo "$(date) exit $?"` logs the substitution's status, not `cmd`'s, in bash, zsh and sh alike. An audit found the pattern on 15 lines in 14 queue drivers and evidence scripts, and rechecked each logged result against its own test output. All held except one: on 2026-12-11, three runs of a DynamisGPU queue-counter test were logged "exit 0" though each had failed. The failure was briefly read as a flaky test, then traced to the branch under test, fixed, and rerun 3/3.
+- Consequence: drivers capture the status first (`rc=$?`), a checker flags the pattern, and results are judged from test output (test counts, completion markers), never from a driver's exit line.
+- Record: exit-status audit (2026-12-12).
+
+### 2026-12-12: C2.8's fast exact arithmetic carries NNJava's exact-tier violations (hypothesis disproved)
+- Evidence: against the v2 precision-matched reference, NNJava's exact tier has 153 violations of 0.03 + 0.003·|ref| (max 0.0444) with C2.8 on. Reverting one piece at a time raises the count: the fixed norms 11,465, attention's acc·fl(1/l) 620, SKINNY routing 13,883, all four together 3,775. The exp floor never triggers.
+- Consequence: each C2.8 piece moves the kernel toward the reference, so modelling C2.8 in the reference won't clear the 153; they come from arithmetic the reference doesn't reproduce. The options went back to the maintainer.
+- Record: NNJava exact-tier ablation (2026-12-12).
+
 ### 2026-12-12: Open: 32K generation flips between two states, about 40 and 42.4 tok/s, cause unknown
 - Evidence: in both arms of the 32K port checks, generation alternated run to run between about 40 and 42.4 tok/s, machine-wide. The canary didn't track it: 24 runs were rejected, and runs at both speeds had `ffn_down` canaries near 2,900 µs. Pairs where both arms ran at the same speed gave 0.996–1.002 (6 pairs).
 - Consequence: assigned to Phase 2b's diagnostics (32K reload spread, the 4K→32K transition). Phase 3's 32K baseline waits for its cause (the maintainer, 2026-12-12).
