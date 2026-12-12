@@ -14,3 +14,23 @@ Draft, filled in as Phase 2a lands: DynamisMLKernels 0.2.0 (contract v2) and its
   - **Conditions of the switch:**
     - Reconstruction repeats bit for bit across processes on the same device. Verified 2026-12-11: fresh processes gave identical logits at 8K and 32K, for prompts and for appends of 17 to 511 rows.
     - The llama.cpp accuracy gates pass with reconstruction at 17–256-row appends over 8K and 32K (worst KL 1.06e-4).
+- **Generation samples on the device (Phase 2a W5; DynamisMLKernels' C2.7 sampler).**
+  - **How it draws:** `Session.generate` draws each token on the GPU by Gumbel-max keyed on (seed, absolute position, token id), and reads back only the token.
+  - **Sampled outputs change; greedy outputs don't:** greedy is still the first largest logit.
+  - **Repeatable:** the same prompt, temperature and seed give the same tokens.
+  - **Non-finite logits:** they no longer throw during generation. NaN counts as −∞, as the sampler defines.
+  - **`LlamaModel.Sampler` is deprecated:** it still samples host-side from returned logits with `Math.exp`, but `generate` no longer uses it and it doesn't reproduce `generate`'s tokens. DynamisMLKernels' `Sampler.reference` is the C2.7 twin for sampling returned logits.
+  - **Logits:** `prefill`, `decode` and `append` still return full logits; they're read back only there.
+- **Contract v2 attention by default (W5):** C2.4 decode attention for passes of at most 16 rows, and C2.5 prefill attention above 48 rows.
+  - `-Dexpresso.attention=f16` / `-Dexpresso.prefill=f16` select the 0.1.x AttentionF16.
+  - `LlamaModel.attentionKernels()` reports which kernels run.
+- **Every pass of at most 16 rows runs C2.1 SKINNY (C2.2, W5).** Before, wide Q6_K weights (`ffn_down`) ran TILED from 14 rows on the M4 Max profile. As a result, an append of 1–16 tokens now gives every token the logits, and the following decode the bits, that decoding them one at a time gives.
+- **New: `Session.append(input, AppendForm, outputOffsets…)`.**
+  - `AppendForm.DECODE` computes appends of more than 16 tokens as 16-row decode passes, so every token equals decoding it alone.
+  - `PREFILL`, the default, keeps prompt processing's passes of up to 512 rows.
+- **New: fast exact mode (contract v2 C2.8, W5).**
+  - **How to open it:** `LlamaModel.open(path, capacity, NumericMode.FAST_EXACT)`, or `-Dexpresso.numeric=fast-exact` as the default of the other opens.
+  - **What it guarantees:** the same bits on every device. Decode runs C2.1 SKINNY, C2.4 attention, and fixed-order norms and epilogues. Prompts run the packed precision with the fixed-order portable flash.
+  - **Cost:** decode stays within 15% of default mode (D8); prompt processing is slower, and the cost is published.
+  - **New accessors:** `numericMode()` and `attentionKernels()`.
+- **The RoPE table is computed with `StrictMath`,** so it's the same on every JVM and platform.

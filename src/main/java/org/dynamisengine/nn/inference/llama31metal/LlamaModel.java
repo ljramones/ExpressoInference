@@ -80,11 +80,48 @@ public final class LlamaModel implements AutoCloseable {
     private boolean closed;
     private LlamaTokenizer tokenizer;
 
-    public static LlamaModel open(Path gguf, int capacity) throws IOException {
-        return open(gguf, capacity, PrefillPrecision.FP16_RECONSTRUCTION);
+    /**
+     * The numeric mode (contract v2). {@code -Dexpresso.numeric=fast-exact} makes {@link #FAST_EXACT} the default of
+     * the opens that don't name a mode (for benchmarks and checkpoint tools).
+     */
+    public enum NumericMode {
+        /** The fastest kernels for this device; the same bits on this device, OS and driver build. The default. */
+        DEFAULT,
+        /**
+         * Fast exact (C2.8): the same bits on every device. Decode runs C2.1 SKINNY, C2.4 attention and fixed-order
+         * norms and epilogues; prompts run the packed precision with the fixed-order portable flash (D7), so prompt
+         * processing is slower. Decode stays within 15% of default mode (D8).
+         */
+        FAST_EXACT;
+
+        static NumericMode fromProperty() {
+            String value = System.getProperty("expresso.numeric", "default");
+            return switch (value) {
+                case "default" -> DEFAULT;
+                case "fast-exact" -> FAST_EXACT;
+                default -> throw new IllegalArgumentException("expresso.numeric must be default or fast-exact: " + value);
+            };
+        }
     }
 
+    public static LlamaModel open(Path gguf, int capacity) throws IOException {
+        return open(gguf, capacity, NumericMode.fromProperty());
+    }
+
+    /** Opens in {@code mode}: default mode prefills with FP16 reconstruction (D7), fast exact with the packed precision. */
+    public static LlamaModel open(Path gguf, int capacity, NumericMode mode) throws IOException {
+        Objects.requireNonNull(mode);
+        return open(gguf, capacity, mode == NumericMode.FAST_EXACT ? PrefillPrecision.PACKED : PrefillPrecision.FP16_RECONSTRUCTION, mode);
+    }
+
+    /** Opens with {@code precision}; under {@code -Dexpresso.numeric=fast-exact}, fast exact with the packed precision. */
     public static LlamaModel open(Path gguf, int capacity, PrefillPrecision precision) throws IOException {
+        Objects.requireNonNull(precision);
+        var mode = NumericMode.fromProperty();
+        return open(gguf, capacity, mode == NumericMode.FAST_EXACT ? PrefillPrecision.PACKED : precision, mode);
+    }
+
+    private static LlamaModel open(Path gguf, int capacity, PrefillPrecision precision, NumericMode mode) throws IOException {
         Objects.requireNonNull(precision);
         long start = System.nanoTime();
         var file = Gguf.open(gguf);
@@ -97,7 +134,11 @@ public final class LlamaModel implements AutoCloseable {
                     .findFirst().orElseThrow(() -> new UnsupportedOperationException("This adapter requires native Apple M4 Max Metal"));
             device = adapter.open();
             boolean allow = precision.reconstructs();
-            var graph = new MetalGraph(device, file, capacity, allow);
+            var opened = device;
+            // fast exact: every kernel is created in the reproducible scope (KitOptions), which fixes its order
+            var graph = mode == NumericMode.FAST_EXACT
+                    ? new org.dynamisengine.gpu.api.compute.kit.KitOptions(true, false).call(() -> new MetalGraph(opened, file, capacity, false, true))
+                    : new MetalGraph(device, file, capacity, allow, false);
             graph.prefillReconstruction(allow);
             var times = new LoadTimes(System.nanoTime()-start, openNs, graph.repackNs(), graph.uploadNs(), graph.rangeNs());
             return new LlamaModel(file, device, graph, capacity, times, precision);
@@ -182,6 +223,16 @@ public final class LlamaModel implements AutoCloseable {
     synchronized void captureProjections(MetalGraph.ProjectionCapture capture) { requireOpen(); graph.captureProjections(capture); }
     /** Number of immutable weight matrices qualified for FP16 reconstruction (passes of 17-512 rows); 0 under PACKED. */
     public synchronized int reconstructionWeightCount() { requireOpen(); return graph.directWeights(); }
+
+    /**
+     * The attention kernels this model runs: {@code "decode=c24, prefill=c25"} by default (contract v2, 0.2.0), with
+     * {@code f16} where {@code -Dexpresso.attention} / {@code -Dexpresso.prefill} select AttentionF16 or the device lacks
+     * the contract v2 kernel.
+     */
+    public synchronized String attentionKernels() { requireOpen(); return "decode=" + graph.attentionMode() + ", prefill=" + graph.prefillMode(); }
+
+    /** The numeric mode this model was opened in. */
+    public synchronized NumericMode numericMode() { requireOpen(); return graph.fastExact() ? NumericMode.FAST_EXACT : NumericMode.DEFAULT; }
     public synchronized LlamaTokenizer tokenizer() {
         requireOpen();
         if (tokenizer == null) tokenizer = LlamaTokenizer.from(file);
@@ -298,7 +349,7 @@ public final class LlamaModel implements AutoCloseable {
                     if (state == QuestionState.INGESTED || ids.length == 1) {
                         result = graph.append(staged, ids, ids.length - 1, 1, new int[]{0}, false)[0];
                     } else {
-                        result = session.appendTo(staged, ids, new int[]{ids.length - 1})[0];
+                        result = session.appendTo(staged, ids, new int[]{ids.length - 1}, MetalGraph.BATCH)[0];
                     }
                     session.sequence.close();
                     session.sequence = staged;
@@ -361,7 +412,28 @@ public final class LlamaModel implements AutoCloseable {
         }
     }
 
-    /** One generation stream's sampler. A seed initializes the stream, and each call advances that stream. */
+    /**
+     * How an append of more than 16 tokens is computed (contract v2, C2.2). Appends of at most 16 tokens are computed as
+     * decode computes them in either form.
+     */
+    public enum AppendForm {
+        /** Prompt processing: passes of up to 512 rows, the prefill GEMMs and prefill attention. The default. */
+        PREFILL,
+        /**
+         * As decode computes them: passes of at most 16 rows (C2.1 SKINNY and C2.4 attention), so every token's logits and
+         * KV equal those of decoding it alone. Slower than prefill for long appends.
+         */
+        DECODE
+    }
+
+    /**
+     * One generation stream's host-side sampler over returned logits.
+     *
+     * @deprecated since 0.2.0: {@link Session#generate} draws on the device (contract v2, C2.7, keyed on the drawn token's
+     *     absolute position) and no longer uses this sampler, which doesn't reproduce its tokens and uses the host's
+     *     {@code Math.exp}. DynamisMLKernels' {@code Sampler.reference} is the C2.7 twin for sampling returned logits.
+     */
+    @Deprecated(since = "0.2.0")
     public static final class Sampler {
         private final double temperature;
         private final SplittableRandom rng;
@@ -441,13 +513,20 @@ public final class LlamaModel implements AutoCloseable {
          * Append IDs and return full logits at the selected zero-based offsets into this input.
          * The offsets must be strictly increasing. An empty selection advances KV without computing the head.
          */
-        public float[][] append(int[] input, int... outputOffsets) {
+        public float[][] append(int[] input, int... outputOffsets) { return append(input, AppendForm.PREFILL, outputOffsets); }
+
+        /**
+         * Append IDs computed in {@code form} and return full logits at the selected zero-based offsets into this input
+         * (strictly increasing). {@link AppendForm#DECODE} gives every token the bits decoding it alone would.
+         */
+        public float[][] append(int[] input, AppendForm form, int... outputOffsets) {
+            Objects.requireNonNull(form, "form");
             synchronized (LlamaModel.this) {
                 usable();
                 int[] ids=input.clone(), rows=outputOffsets.clone();
                 checkRequest(ids, rows, capacity-sequence.tokens());
                 try {
-                    return appendTo(sequence, ids, rows);
+                    return appendTo(sequence, ids, rows, form == AppendForm.DECODE ? MetalGraph.C24_ROWS : MetalGraph.BATCH);
                 } catch (RuntimeException | Error failure) {
                     // A failed command can leave the GPU or reserved KV pages partially advanced.
                     try {
@@ -460,11 +539,11 @@ public final class LlamaModel implements AutoCloseable {
             }
         }
 
-        private float[][] appendTo(PagedKvCache.Sequence target, int[] ids, int[] rows) {
+        private float[][] appendTo(PagedKvCache.Sequence target, int[] ids, int[] rows, int pass) {
             float[][] outputs=new float[rows.length][];
             int next=0;
-            for (int offset=0;offset<ids.length;offset+=MetalGraph.BATCH) {
-                int count=Math.min(MetalGraph.BATCH,ids.length-offset);
+            for (int offset=0;offset<ids.length;offset+=pass) {
+                int count=Math.min(pass,ids.length-offset);
                 int first=next;
                 while(next<rows.length && rows[next]<offset+count) next++;
                 int[] local=new int[next-first];
@@ -477,7 +556,9 @@ public final class LlamaModel implements AutoCloseable {
 
         /**
          * Append the prompt and generate up to maxNewTokens, including a sampled EOS in the returned IDs and KV.
-         * A zero temperature is greedy. A positive temperature samples the complete CPU-side logit vector using this seed.
+         * Tokens are drawn on the device (contract v2, C2.7): a zero temperature is greedy; a positive one draws by
+         * Gumbel-max keyed on (seed, absolute position, token id), so the same prompt, temperature and seed give the same
+         * tokens at the same positions. Only each drawn token is read back, not the logits.
          * The checkpoint end-of-text, end-of-message, and end-of-turn tokens always stop, and applications may supply additional stop token IDs.
          */
         public int[] generate(int[] prompt, int maxNewTokens, double temperature, long seed, int... extraStops) {
@@ -485,30 +566,52 @@ public final class LlamaModel implements AutoCloseable {
                 usable();
                 if (maxNewTokens<0 || maxNewTokens>(long)capacity-sequence.tokens()-prompt.length)
                     throw new IllegalArgumentException("Generation exceeds remaining context");
-                var sampler = new Sampler(temperature,seed);
+                if (!Double.isFinite(temperature) || temperature < 0) throw new IllegalArgumentException("Invalid temperature");
+                var settings = temperature == 0 ? org.dynamisengine.nn.gpu.primitives.Sampler.Settings.greedy()
+                        : new org.dynamisengine.nn.gpu.primitives.Sampler.Settings((float) temperature, 0, 1f, seed);
                 int[] stops=extraStops.clone();
                 for(int token:stops) checkId(token);
                 Arrays.sort(stops);
+                int[] ids=prompt.clone();
+                checkRequest(ids, new int[0], capacity-sequence.tokens());
                 long start=System.nanoTime();
-                float[] logits=prefill(prompt);
                 int[] tokens=new int[maxNewTokens];
                 long[] selected=new long[maxNewTokens];
                 int count=0;
                 try {
-                    while (count<tokens.length) {
-                        int token=sampler.next(logits);
+                    if (maxNewTokens == 0) { appendTo(sequence, ids, new int[0], MetalGraph.BATCH); return tokens; }
+                    int token=draw(ids, settings);
+                    while (true) {
                         selected[count]=System.nanoTime();
                         tokens[count++]=token;
-                        logits=decode(token);
-                        if(isEndOfGeneration(token) || Arrays.binarySearch(stops,token)>=0) return Arrays.copyOf(tokens,count);
+                        boolean stop = isEndOfGeneration(token) || Arrays.binarySearch(stops,token)>=0;
+                        if (stop || count==tokens.length) {
+                            appendTo(sequence, new int[]{token}, new int[0], MetalGraph.BATCH);   // into KV, no head
+                            return Arrays.copyOf(tokens,count);
+                        }
+                        token=draw(new int[]{token}, settings);
                     }
-                    return tokens;
+                } catch (RuntimeException | Error failure) {
+                    // As append: a failed command can leave the GPU or reserved KV pages partially advanced.
+                    try {
+                        if (sessions.size() > 1 && isolatedFailure(failure)) close();
+                        else LlamaModel.this.close();
+                    }
+                    catch (RuntimeException | Error closing) { failure.addSuppressed(closing); }
+                    throw failure;
                 } finally {
                     long[] gaps=new long[Math.max(0,count-1)];
                     for (int i=1;i<count;i++) gaps[i-1]=selected[i]-selected[i-1];
                     lastGeneration=new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps);
                 }
             }
+        }
+
+        /** Appends ids (prefill form) and draws the next token on the device from the last one's logits. */
+        private int draw(int[] ids, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings) {
+            int last=(ids.length-1)/MetalGraph.BATCH*MetalGraph.BATCH;
+            if (last>0) appendTo(sequence, Arrays.copyOf(ids,last), new int[0], MetalGraph.BATCH);
+            return graph.appendAndDraw(sequence, ids, last, ids.length-last, settings, precision.reconstructs());
         }
 
         @Override public void close() {

@@ -76,7 +76,7 @@ MAVEN_REPOSITORY=~/.m2/repository .github/scripts/install-pinned-kernels.sh
 mvn clean verify
 ```
 
-While the pin is in place, the engine follows contract v2's summation orders, so CI checks it against the llama.cpp references but not byte for byte against the 0.1.x engine capture. C2.4 decode attention is opt-in: `-Dexpresso.attention=c24` runs it for every pass of up to 16 rows.
+While the pin is in place, the engine follows contract v2's summation orders, so CI checks it against the llama.cpp references but not byte for byte against the 0.1.x engine capture. Contract v2's attention kernels are the defaults: C2.4 decode attention for every pass of up to 16 rows, and C2.5 prefill attention for prefill-form segments of more than 48 rows (17–48 rows keep AttentionF16). `-Dexpresso.attention=f16` and `-Dexpresso.prefill=f16` select the 0.1.x AttentionF16 instead, and `LlamaModel.attentionKernels()` reports which kernels run.
 
 The unit tests run without hardware. On a 40-core M4 Max with the qualified checkpoint, `mvn -Dnnjava.test.gguf=/absolute/path/model.gguf verify` also runs `PackedQuestionsHardwareTest`. The tokenizer parity check is described in [src/test/tokenizer/README.md](src/test/tokenizer/README.md).
 

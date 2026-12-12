@@ -53,8 +53,8 @@ public final class BenchRun {
         summary.put("depth", depth);
         summary.put("decode_tokens", decode);
         summary.put("prefill_precision", args[6]);
-        summary.put("attention", System.getProperty("expresso.attention", "f16"));   // Phase 2a W2 opt-in (MetalGraph)
-        summary.put("prefill", System.getProperty("expresso.prefill", "f16"));   // Phase 2a W3 opt-in (MetalGraph)
+        summary.put("attention", System.getProperty("expresso.attention", "default"));   // C2.4 by default since W5 (MetalGraph)
+        summary.put("prefill", System.getProperty("expresso.prefill", "default"));   // C2.5 by default since W5 (MetalGraph)
         long opening = System.nanoTime();
         try (var model = LlamaModel.open(gguf, depth + extra, precision)) {
             var load = model.loadTimes();
@@ -137,17 +137,23 @@ public final class BenchRun {
                     }
                     long totalNs = Arrays.stream(cycleNs).sum();
                     long tokens = (long) cycles * decode;
-                    summary.put("decode", Map.of("cycles", cycles, "tokens", tokens, "tok_s", tokens * 1e9 / totalNs,
+                    summary.put("decode", Map.of("path", "session.decode(), teacher-forced, full logits read back each token (secondary figure)",
+                            "cycles", cycles, "tokens", tokens, "tok_s", tokens * 1e9 / totalNs,
                             "ms_per_token", ms(totalNs) / tokens, "gpu_ms_per_token", gpuTotal / 1e6 / tokens,
                             "cycle_tok_s", Arrays.stream(cycleNs).mapToDouble(ns -> decode * 1e9 / ns).boxed().toList(),
                             "step_ms_p50", ms(percentile(stepWall, 50)), "step_ms_p95", ms(percentile(stepWall, 95))));
                 }
                 summary.put("probe_logits_sha256", probes);
 
+                // The decode figure of record (Larry, 2026-12-11; Phase 3's baseline and MLX-parity gate): generate(),
+                // which draws each token on the device and reads back only the token. One untimed cycle first (the
+                // protocol discards a process's first timed cell), then GENERATION-CYCLES timed ones.
                 if (generationCycles > 0) {
                     var gaps = new ArrayList<Long>();
                     var firsts = new ArrayList<Long>();
                     long tokens = 0, ns = 0;
+                    session.truncate(depth - 1);
+                    session.generate(new int[]{ids[depth - 1]}, decode, 0.7, 16999L);
                     try (var gen = Files.newBufferedWriter(out.resolve("generation.csv"))) {
                         gen.write("cycle,seed,tokens,first_token_ns,wall_ns\n");
                         for (int c = 0; c < generationCycles; c++) {
@@ -164,7 +170,8 @@ public final class BenchRun {
                             gen.write((c + 1) + "," + seed + "," + made.length + "," + timing.timeToFirstTokenNs() + "," + wall + "\n");
                         }
                     }
-                    summary.put("generation", Map.of("cycles", generationCycles, "tokens", tokens, "tok_s", tokens * 1e9 / ns,
+                    summary.put("generation", Map.of("path", "generate(): device sampler (C2.7, T 0.7), only the token read back; one untimed cycle first",
+                            "cycles", generationCycles, "tokens", tokens, "tok_s", tokens * 1e9 / ns,
                             "inter_token_ms_p50", gaps.isEmpty() ? -1 : ms(percentile(gaps, 50)),
                             "inter_token_ms_p95", gaps.isEmpty() ? -1 : ms(percentile(gaps, 95)),
                             "first_token_ms_p50", ms(percentile(firsts, 50))));

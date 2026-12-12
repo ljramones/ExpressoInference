@@ -20,15 +20,17 @@ final class MetalGraph implements AutoCloseable {
     private static final GemmF16.Shape FFN_DECODE = GemmF16.Shape.ofTransposedB(1, F, D, 1, 0);
     private static final Duration TIMEOUT = Duration.ofMinutes(4);
     /**
-     * Phase 2a W2 opt-in: {@code -Dexpresso.attention=c24} runs contract v2's C2.4 decode attention
-     * ({@link DecodeAttention}) for every pass of at most {@value #C24_ROWS} rows; {@code f16} (the default) keeps
-     * {@link AttentionF16}. Larger passes always use AttentionF16.
+     * Contract v2's C2.4 decode attention ({@link DecodeAttention}) runs every pass of at most {@value #C24_ROWS} rows by
+     * default (Phase 2a W5). {@code -Dexpresso.attention=c24} requires it (failing where the device lacks it);
+     * {@code f16} keeps {@link AttentionF16}, the 0.1.x kernel. The default falls back to AttentionF16 where the device
+     * lacks C2.4 ({@link #attentionMode()} says which runs).
      */
     static final String ATTENTION_PROPERTY = "expresso.attention";
     /**
-     * Phase 2a W3 opt-in: {@code -Dexpresso.prefill=c25} runs contract v2's C2.5 default-mode prefill attention
-     * ({@link PrefillAttention}, MLX's kernel adapted) for every pass of more than {@value #C24_ROWS} rows; {@code f16}
-     * (the default) keeps {@link AttentionF16}.
+     * Contract v2's C2.5 default-mode prefill attention ({@link PrefillAttention}, MLX's kernel adapted) runs prefill-form
+     * segments of more than {@value #C25_ABOVE_ROWS} rows by default (Phase 2a W5). {@code -Dexpresso.prefill=c25}
+     * requires it; {@code f16} keeps {@link AttentionF16}. The default falls back to AttentionF16 where the device lacks
+     * C2.5 ({@link #prefillMode()}).
      */
     static final String PREFILL_PROPERTY = "expresso.prefill";
     static final int C24_ROWS = 16;
@@ -52,9 +54,15 @@ final class MetalGraph implements AutoCloseable {
     private final Rope rope;
     private final Cast cast;
     private final QuantizedGemm quant, headGemm;
+    /**
+     * C2.2: every pass of at most {@value #C24_ROWS} rows runs C2.1 SKINNY. The device profile's own crossover runs TILED from
+     * 14 rows for wide Q6_K weights (ffn_down), which changes those rows' bits; this pins SKINNY for them.
+     */
+    private final QuantizedGemm skinny;
     private final AttentionF16 attention;
     private final DecodeAttention decodeAttention;
     private final PrefillAttention prefillAttention;
+    private final Sampler sampler;
     private GpuBuffer decodePartials;
     private final PagedKvCache cache;
     private final Rope.Table ropeTable;
@@ -62,9 +70,11 @@ final class MetalGraph implements AutoCloseable {
     private final Layer[] layers = new Layer[32];
     private final Weight head;
     private final float epsilon;
-    private final GpuBuffer freq, finalNorm, logits, x0, x1, norm, q, k, v, qr, kr, heads, attnOutput, tokenOutput, mid, up, gate, positions;
+    private final GpuBuffer freq, finalNorm, logits, token, x0, x1, norm, q, k, v, qr, kr, heads, attnOutput, tokenOutput, mid, up, gate, positions;
     private long repackNs, uploadNs, rangeNs;
     private final boolean allowReconstruction;
+    /** Fast exact mode (contract v2 C2.8): built inside KitOptions' reproducible scope; C2.4 required, no C2.5. */
+    private final boolean fastExact;
     private int eligibleProjections;
     private boolean directPrefill;
     private boolean fusedUpGateAvailable = true;
@@ -129,9 +139,11 @@ final class MetalGraph implements AutoCloseable {
     }
 
     /** Open with an externally owned device; device closure also cleans up a partially loaded model. */
-    MetalGraph(GpuDevice device, Gguf file, int capacity, boolean allowReconstruction) {
+    MetalGraph(GpuDevice device, Gguf file, int capacity, boolean allowReconstruction, boolean fastExact) {
         this.device = device;
         this.file = file;
+        this.fastExact = fastExact;
+        if (fastExact && allowReconstruction) throw new IllegalArgumentException("fast exact mode runs the packed prefill precision (D7)");
         this.allowReconstruction = allowReconstruction;
         if (!file.text("general.architecture").equals("llama") || file.integer("llama.block_count") != layers.length
                 || file.integer("llama.embedding_length") != D || file.integer("llama.feed_forward_length") != F
@@ -144,9 +156,12 @@ final class MetalGraph implements AutoCloseable {
         cast = Cast.create(device);
         quant = QuantizedGemm.createForFixedDispatches(device, GemmF16.Input.FP16, Precision.FP16);
         headGemm = QuantizedGemm.create(device, GemmF16.Input.FP16, Precision.FP32);
+        skinny = QuantizedGemm.create(device, QuantizedGemm.Algorithm.SKINNY, GemmF16.Input.FP16, Precision.FP16);
         attention = AttentionF16.create(device, Precision.FP16);
-        decodeAttention = decodeAttention(device);
-        prefillAttention = prefillAttention(device);
+        decodeAttention = decodeAttention(device, fastExact);
+        // fast exact: prefill-form passes run AttentionF16's portable flash (created in the reproducible scope), not C2.5
+        prefillAttention = fastExact ? null : prefillAttention(device);
+        sampler = Sampler.create(device);
         cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(capacity, PAGE)));
         float[] factors = file.floats("rope_freqs.weight");
         if (factors.length != HD / 2) throw new IllegalArgumentException("RoPE factor count");
@@ -154,10 +169,11 @@ final class MetalGraph implements AutoCloseable {
         float[] cs = new float[capacity * HD];
         for (int i=0; i<factors.length; i++) {
             if (!(factors[i]>0 && Float.isFinite(factors[i]))) throw new IllegalArgumentException("Invalid RoPE factor");
-            double frequency = Math.pow(theta, -2.0 * i / HD) / factors[i];
+            // StrictMath: the same table on every JVM and platform (fast exact's cross-device identity starts here)
+            double frequency = StrictMath.pow(theta, -2.0 * i / HD) / factors[i];
             for (int p=0; p<capacity; p++) {
-                cs[p*HD+2*i]=(float)Math.cos(p*frequency);
-                cs[p*HD+2*i+1]=(float)Math.sin(p*frequency);
+                cs[p*HD+2*i]=(float)StrictMath.cos(p*frequency);
+                cs[p*HD+2*i+1]=(float)StrictMath.sin(p*frequency);
             }
         }
         ropeTable = Rope.Table.of(capacity, HD, cs);
@@ -172,6 +188,7 @@ final class MetalGraph implements AutoCloseable {
         finalNorm=vector("output_norm.weight");
         head=weight("output.weight",VOCAB,D);
         logits=buffer(4L*VOCAB);
+        token=buffer(16);
         positions=buffer(4L*BATCH);
         x0=activation(D); x1=activation(D); norm=activation(D);
         q=activation(D); k=activation(KD); v=activation(KD); qr=activation(D); kr=activation(KD);
@@ -180,34 +197,40 @@ final class MetalGraph implements AutoCloseable {
         if (decodeAttention != null) decodePartials = buffer(decodeAttention.partialsBytes(H, C24_ROWS, HD));
     }
 
-    /** The C2.4 decode attention when {@value #ATTENTION_PROPERTY} opts in, else null. */
-    private static DecodeAttention decodeAttention(GpuDevice device) {
-        String mode = System.getProperty(ATTENTION_PROPERTY, "f16");
+    /** C2.4 decode attention unless {@value #ATTENTION_PROPERTY} is f16 (null), or the device lacks it by default. */
+    private static DecodeAttention decodeAttention(GpuDevice device, boolean fastExact) {
+        String mode = fastExact ? "c24" : System.getProperty(ATTENTION_PROPERTY, "default");   // fast exact requires C2.4
         if (mode.equals("f16")) return null;
-        if (!mode.equals("c24")) throw new IllegalArgumentException(ATTENTION_PROPERTY + " must be f16 or c24: " + mode);
+        if (!mode.equals("c24") && !mode.equals("default"))
+            throw new IllegalArgumentException(ATTENTION_PROPERTY + " must be f16 or c24: " + mode);
         var c24 = DecodeAttention.create(device);
         if (!c24.supported()) {
             c24.close();
+            if (mode.equals("default")) return null;
             throw new UnsupportedOperationException("C2.4 decode attention is not supported on " + device.adapter().name());
         }
         return c24;
     }
 
-    /** C2.5's default-mode prefill attention when {@value #PREFILL_PROPERTY} opts in, else null. */
+    /** C2.5 prefill attention unless {@value #PREFILL_PROPERTY} is f16 (null), or the device lacks it by default. */
     private static PrefillAttention prefillAttention(GpuDevice device) {
-        String mode = System.getProperty(PREFILL_PROPERTY, "f16");
+        String mode = System.getProperty(PREFILL_PROPERTY, "default");
         if (mode.equals("f16")) return null;
-        if (!mode.equals("c25")) throw new IllegalArgumentException(PREFILL_PROPERTY + " must be f16 or c25: " + mode);
+        if (!mode.equals("c25") && !mode.equals("default"))
+            throw new IllegalArgumentException(PREFILL_PROPERTY + " must be f16 or c25: " + mode);
         var c25 = PrefillAttention.create(device);
         if (!c25.supported()) {
             c25.close();
+            if (mode.equals("default")) return null;
             throw new UnsupportedOperationException("C2.5 prefill attention is not supported on " + device.adapter().name());
         }
         return c25;
     }
 
     /** The prefill attention in use for passes of more than 48 rows (17-48 rows: AttentionF16): "c25" or "f16". */
-    String prefillMode() { return prefillAttention != null ? "c25" : "f16"; }
+    String prefillMode() { return prefillAttention != null ? "c25" : fastExact ? "portable" : "f16"; }
+
+    boolean fastExact() { return fastExact; }
 
     /** The decode attention in use for passes of at most 16 rows: "c24" or "f16". */
     String attentionMode() { return decodeAttention != null ? "c24" : "f16"; }
@@ -263,7 +286,9 @@ final class MetalGraph implements AutoCloseable {
             dense.encode(e, in, directScratch, out, shape, ep, null, g, residual);
             return;
         }
-        (w==head ? headGemm : quant).encode(e,in,w.shape,w.data,out,shape,ep,null,g,residual);
+        var gemm = w==head ? headGemm : quant;
+        if (m <= C24_ROWS && w != head && quant.algorithm(shape, w.shape()) != QuantizedGemm.Algorithm.SKINNY) gemm = skinny;
+        gemm.encode(e,in,w.shape,w.data,out,shape,ep,null,g,residual);
     }
     private record Rows(PagedKvCache.Sequence sequence, int start, int offset, int count) {}
 
@@ -369,6 +394,21 @@ final class MetalGraph implements AutoCloseable {
 
     /** The session layer validates token IDs, positions and capacity before submitting. */
     float[][] append(List<Input> inputs, int[] outputs, boolean reconstruct) {
+        return run(inputs, outputs, reconstruct, null).logits();
+    }
+
+    /**
+     * Appends one segment and draws the next token on the device (C2.7): the last row's logits stay on the GPU, and only
+     * the token is read back. The draw is keyed on the absolute position of the token drawn (the sequence length after
+     * the append).
+     */
+    int appendAndDraw(PagedKvCache.Sequence seq, int[] ids, int offset, int count, Sampler.Settings settings, boolean reconstruct) {
+        return run(List.of(new Input(seq, ids, offset, count)), new int[] {count - 1}, reconstruct, settings).token();
+    }
+
+    private record Outcome(float[][] logits, int token) {}
+
+    private Outcome run(List<Input> inputs, int[] outputs, boolean reconstruct, Sampler.Settings draw) {
         long started = System.nanoTime();
         int count = 0;
         var segments = new ArrayList<Rows>(inputs.size());
@@ -388,7 +428,8 @@ final class MetalGraph implements AutoCloseable {
                 pos.putInt(segment.sequence().tokens()+i);
             }
         }
-        var result = new float[outputs.length][];
+        var result = new float[draw == null ? outputs.length : 0][];
+        int drawnToken = -1;
         captured.clear();
         try (var e = device.encoder()) {
             boolean profiled = profileDispatches;
@@ -401,13 +442,21 @@ final class MetalGraph implements AutoCloseable {
             highWaterPages = Math.max(highWaterPages, kv.pages() - kv.free());
             var errors = count == 1 ? e.batchErrors(layers.length * ERROR_SLOTS_PER_LAYER) : null;
             for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, errors, reconstruct);
-            var reads = new GpuReadback[outputs.length];
+            var reads = new GpuReadback[draw == null ? outputs.length : 0];
+            GpuReadback drawn = null;
             for (int j=0; j<outputs.length; j++) {
                 try (var row = x0.slice(2L * D * outputs[j], 2L * D)) {
                     norms.encode(e, Norms.Kind.RMS, row, null, null, finalNorm, null, norm, Norms.Shape.of(1,D,epsilon));
                 }
                 project(e, norm, head, logits, 1, Epilogue.NONE, null, null,reconstruct);
-                reads[j] = e.download(logits);
+                if (draw == null) {
+                    reads[j] = e.download(logits);
+                } else {
+                    var last = segments.getLast();
+                    int position = last.start() + last.count();   // the drawn token's absolute position
+                    sampler.encode(e, logits, token, Sampler.Shape.of(1, VOCAB), List.of(new Sampler.Draw(draw, position)));
+                    try (var t = token.slice(0, 4)) { drawn = e.download(t); }
+                }
             }
             try (var submission = device.queue().submit(e)) {
                 await(submission);
@@ -416,6 +465,7 @@ final class MetalGraph implements AutoCloseable {
                     result[j] = new float[VOCAB];
                     ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
                 }
+                if (drawn != null) drawnToken = ByteBuffer.wrap(drawn.bytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
                 long gpuNs = submission.gpuTime().map(Duration::toNanos).orElse(-1L);
                 var dispatches = profiled ? submission.dispatchTimings().stream()
                         .map(d -> new LlamaModel.DispatchTime(d.label() == null ? "" : d.label(), d.time().toNanos())).toList()
@@ -423,14 +473,15 @@ final class MetalGraph implements AutoCloseable {
                 lastStep = new LlamaModel.StepTiming(count, outputs.length, System.nanoTime() - started, gpuNs, dispatches);
             }
         }
-        return result;
+        return new Outcome(result, drawnToken);
     }
     @Override public void close() {
         if (dense != null) dense.close();
         if (unpack != null) unpack.close();
         if (decodeAttention != null) decodeAttention.close();
         if (prefillAttention != null) prefillAttention.close();
-        cache.close(); attention.close(); quant.close(); headGemm.close(); cast.close(); rope.close(); norms.close();
+        sampler.close();
+        cache.close(); attention.close(); quant.close(); skinny.close(); headGemm.close(); cast.close(); rope.close(); norms.close();
         for (var b:buffers.reversed()) b.close();
     }
 }
