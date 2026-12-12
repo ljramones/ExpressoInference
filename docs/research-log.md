@@ -2,6 +2,11 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
+### 2026-12-12: Validation-interaction failures only show up in a validation-mode run (method lesson)
+- Evidence: DynamisMLKernels 0.2.0's candidate passed every local fidelity run, then failed CI's Apple validation job. DynamisGPU 2.1.0 refuses over-budget pipelines at creation, and Metal shader validation about doubles a kernel's group-shared memory, so a threadgroup-memory test errored only there. A full local validation run with CI's environment reproduced it exactly; a single-test run did not. Metal validation needs `MTL_SHADER_VALIDATION=1` and `MTL_DEBUG_LAYER=1`. MoltenVK validation uses the Vulkan SDK's validation layer with Metal validation off, as CI runs it.
+- Consequence: the release checklist runs the full conformance script locally in validation mode, on Metal and MoltenVK with CI's settings, before a release PR. The test was fixed, and 0.2.0 shipped with the same bundle bytes.
+- Record: DynamisMLKernels 0.2.0 release (PR #16); release checklist.
+
 ### 2026-12-12: A `$(date)` in a driver's status line reset `$?` to 0 (method lesson)
 - Evidence: `cmd; echo "$(date) exit $?"` logs the substitution's status, not `cmd`'s, in bash, zsh and sh alike. An audit found the pattern on 15 lines in 14 queue drivers and evidence scripts, and rechecked each logged result against its own test output. All held except one: on 2026-12-11, three runs of a DynamisGPU queue-counter test were logged "exit 0" though each had failed. The failure was briefly read as a flaky test, then traced to the branch under test, fixed, and rerun 3/3.
 - Consequence: drivers capture the status first (`rc=$?`), a checker flags the pattern, and results are judged from test output (test counts, completion markers), never from a driver's exit line.
