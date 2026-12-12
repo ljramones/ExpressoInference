@@ -75,7 +75,7 @@ MAVEN_REPOSITORY=~/.m2/repository .github/scripts/install-bundles.sh
 mvn clean verify
 ```
 
-While the pin is in place, the engine follows contract v2's summation orders, so CI checks it against the llama.cpp references but not byte for byte against the 0.1.x engine capture. Contract v2's attention kernels are the defaults: C2.4 decode attention for every pass of up to 16 rows, and C2.5 prefill attention for prefill-form segments of more than 48 rows (17–48 rows keep AttentionF16). `-Dexpresso.attention=f16` and `-Dexpresso.prefill=f16` select the 0.1.x AttentionF16 instead, and `LlamaModel.attentionKernels()` reports which kernels run.
+The engine follows contract v2's summation orders: CI checks it against the llama.cpp references and byte for byte against the contract v2 engine capture (`4k-engine-v2`). Contract v2's attention kernels are the defaults: C2.4 decode attention for every pass of up to 16 rows, and C2.5 prefill attention for prefill-form segments of more than 48 rows (17–48 rows keep AttentionF16). `-Dexpresso.attention=f16` and `-Dexpresso.prefill=f16` select the 0.1.x AttentionF16 instead, and `LlamaModel.attentionKernels()` reports which kernels run.
 
 The unit tests run without hardware. On a 40-core M4 Max with the qualified checkpoint, `mvn -Dnnjava.test.gguf=/absolute/path/model.gguf verify` also runs `PackedQuestionsHardwareTest`. The tokenizer parity check is described in [src/test/tokenizer/README.md](src/test/tokenizer/README.md).
 
@@ -89,7 +89,7 @@ java --enable-native-access=ALL-UNNAMED -cp "$EXPRESSO_CP" examples/Generate.jav
 
 ## Releasing
 
-Releases are GitHub Maven bundles, like the runtime. The script refuses to release while DynamisMLKernels is pinned to a commit (Phase 2a). In the release commit, set the version in `pom.xml` (the script refuses a `-SNAPSHOT`) and `project.build.outputTimestamp` to the release date. Then build against the verified runtime bundles in an isolated repository:
+Releases are GitHub Maven bundles, like the runtime. The script refuses to release while DynamisMLKernels is pinned to a commit (as it was during Phase 2a) or a dependency is a snapshot. In the release commit, set the version in `pom.xml` (the script refuses a `-SNAPSHOT`) and `project.build.outputTimestamp` to the release date. Then build against the verified runtime bundles in an isolated repository:
 
 ```sh
 M2=$(mktemp -d)
