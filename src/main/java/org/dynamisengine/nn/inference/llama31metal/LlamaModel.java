@@ -60,6 +60,8 @@ public final class LlamaModel implements AutoCloseable {
     }
     /** KV pages shared by all sessions: tokens per page, pages in the pool, pages in use now and the most ever in use. */
     public record KvUsage(int pageTokens, int poolPages, int usedPages, int highWaterPages) {}
+    /** One KV pool growth (amendment C): pages before and after, and the time the step waited for it. */
+    public record KvGrowth(int fromPages, int toPages, long pauseNs) {}
     /**
      * Timing of a session's last {@link Session#generate}: from the call to the first selected token (prompt
      * processing plus selection), then between consecutive selected tokens.
@@ -72,6 +74,8 @@ public final class LlamaModel implements AutoCloseable {
     private final Thread owner = Thread.currentThread();
     private final Gguf file;
     private final GpuDevice device;
+    /** Non-null with -Dexpresso.countAllocations=true (Phase 2b's zero-allocation gate). */
+    AllocationCounter allocations;
     private final MetalGraph graph;
     private final int capacity;
     private final LoadTimes times;
@@ -121,7 +125,24 @@ public final class LlamaModel implements AutoCloseable {
         return open(gguf, capacity, mode == NumericMode.FAST_EXACT ? PrefillPrecision.PACKED : precision, mode);
     }
 
+    /**
+     * Opens with KV pools that start with pages for {@code initialTokens} and grow geometrically up to {@code capacity}
+     * (Phase 2b, amendment C): for requests whose maximum length isn't known. {@link #open(Path, int, NumericMode)}
+     * reserves the whole capacity up front instead. Each growth pauses the step that triggers it ({@link #kvGrowths()}).
+     */
+    public static LlamaModel openGrowing(Path gguf, int capacity, int initialTokens, NumericMode mode) throws IOException {
+        Objects.requireNonNull(mode);
+        return open(gguf, capacity, initialTokens, mode == NumericMode.FAST_EXACT ? PrefillPrecision.PACKED : PrefillPrecision.FP16_RECONSTRUCTION, mode);
+    }
+
+    /** The KV growths so far, oldest first. */
+    public synchronized List<KvGrowth> kvGrowths() { requireOpen(); return graph.growths(); }
+
     private static LlamaModel open(Path gguf, int capacity, PrefillPrecision precision, NumericMode mode) throws IOException {
+        return open(gguf, capacity, capacity, precision, mode);
+    }
+
+    private static LlamaModel open(Path gguf, int capacity, int initialTokens, PrefillPrecision precision, NumericMode mode) throws IOException {
         Objects.requireNonNull(precision);
         long start = System.nanoTime();
         var file = Gguf.open(gguf);
@@ -133,15 +154,19 @@ public final class LlamaModel implements AutoCloseable {
                     .flatMap(provider -> provider.adapters().stream()).filter(a -> a.name().equals("Apple M4 Max"))
                     .findFirst().orElseThrow(() -> new UnsupportedOperationException("This adapter requires native Apple M4 Max Metal"));
             device = adapter.open();
+            var counter = AllocationCounter.enabled() ? new AllocationCounter() : null;
+            if (counter != null) device = counter.wrap(device);
             boolean allow = precision.reconstructs();
             var opened = device;
             // fast exact: every kernel is created in the reproducible scope (KitOptions), which fixes its order
             var graph = mode == NumericMode.FAST_EXACT
-                    ? new org.dynamisengine.gpu.api.compute.kit.KitOptions(true, false).call(() -> new MetalGraph(opened, file, capacity, false, true))
-                    : new MetalGraph(device, file, capacity, allow, false);
+                    ? new org.dynamisengine.gpu.api.compute.kit.KitOptions(true, false).call(() -> new MetalGraph(opened, file, capacity, initialTokens, false, true))
+                    : new MetalGraph(device, file, capacity, initialTokens, allow, false);
             graph.prefillReconstruction(allow);
             var times = new LoadTimes(System.nanoTime()-start, openNs, graph.repackNs(), graph.uploadNs(), graph.rangeNs());
-            return new LlamaModel(file, device, graph, capacity, times, precision);
+            var model = new LlamaModel(file, device, graph, capacity, times, precision);
+            model.allocations = counter;
+            return model;
         } catch (RuntimeException | Error failure) {
             try {
                 if (device != null) device.close();

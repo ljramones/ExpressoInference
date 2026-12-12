@@ -94,6 +94,27 @@ final class MetalGraph implements AutoCloseable {
     private boolean profileDispatches;
     private LlamaModel.StepTiming lastStep;
     private int highWaterPages;
+    private final int maxPages;
+    private final List<LlamaModel.KvGrowth> growths = new ArrayList<>();
+
+    /**
+     * Amendment C: before a pass reserves, grows every layer's pools (DynamisMLKernels' realloc-and-copy, one pool at a
+     * time) when the pass needs more pages than are free: to twice the pages, or more if the pass needs it, capped at
+     * the capacity. Prior steps are complete (every pass awaits its submission), so the copies see final KV.
+     */
+    private void growFor(List<Rows> segments) {
+        int need = 0;
+        for (var segment : segments) need = Math.addExact(need, cache.pagesNeeded(segment.sequence(), segment.count()));
+        var stats = cache.stats();
+        if (need <= stats.free()) return;
+        int pages = stats.pages(), used = pages - stats.free();
+        int target = Math.min(maxPages, Math.max(2 * pages, used + need));
+        if (target <= pages) return;   // at the ceiling: reserve reports the shortage
+        var pause = cache.grow(target);
+        growths.add(new LlamaModel.KvGrowth(pages, target, pause.toNanos()));
+    }
+
+    List<LlamaModel.KvGrowth> growths() { return List.copyOf(growths); }
 
     /** Set between requests on this single-owner synchronous session. Zero signals exact fallback. */
     public int prefillReconstruction(boolean requested) {
@@ -150,6 +171,15 @@ final class MetalGraph implements AutoCloseable {
 
     /** Open with an externally owned device; device closure also cleans up a partially loaded model. */
     MetalGraph(GpuDevice device, Gguf file, int capacity, boolean allowReconstruction, boolean fastExact) {
+        this(device, file, capacity, capacity, allowReconstruction, fastExact);
+    }
+
+    /**
+     * {@code capacity} is the most tokens the model may hold (the RoPE table and the KV pools' ceiling); the pools start
+     * with pages for {@code initialTokens} and grow geometrically (amendment C, Phase 2b) when a pass needs more pages
+     * than are free. {@code initialTokens == capacity} reserves up front, as when the maximum length is known.
+     */
+    MetalGraph(GpuDevice device, Gguf file, int capacity, int initialTokens, boolean allowReconstruction, boolean fastExact) {
         this.device = device;
         this.file = file;
         this.fastExact = fastExact;
@@ -175,7 +205,9 @@ final class MetalGraph implements AutoCloseable {
         // fast exact: prefill-form passes run AttentionF16's portable flash (created in the reproducible scope), not C2.5
         prefillAttention = fastExact ? null : prefillAttention(device);
         sampler = Sampler.create(device);
-        cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(capacity, PAGE)));
+        if (initialTokens < 1 || initialTokens > capacity) throw new IllegalArgumentException("initial tokens outside 1.." + capacity);
+        maxPages = Math.ceilDiv(capacity, PAGE);
+        cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(initialTokens, PAGE)));
         float[] factors = file.floats("rope_freqs.weight");
         if (factors.length != HD / 2) throw new IllegalArgumentException("RoPE factor count");
         double theta = file.decimal("llama.rope.freq_base");
@@ -495,6 +527,7 @@ final class MetalGraph implements AutoCloseable {
             count = Math.addExact(count, segment.count());
         }
         if (count == 0 || count > BATCH) throw new IllegalArgumentException("Invalid packed row count");
+        growFor(segments);
         var input = ByteBuffer.allocate(2 * D * count).order(ByteOrder.LITTLE_ENDIAN);
         var pos = ByteBuffer.allocate(4 * count).order(ByteOrder.LITTLE_ENDIAN);
         for (var segment : inputs) {
