@@ -269,6 +269,10 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **Candidate:** the first large allocation after a smaller run, for example the 32K KV pool and scratch after 4K-sized processes.
     - **The KV segment work tests it:** alternate 4K and 32K processes, record the first 32K run's per-kernel times, and compare with and without pre-reserved segments and scratch.
     - **Until it's explained:** benchmark campaigns run one discarded 32K primer before each 32K block.
+  - **Diagnostic: the 32K two-state flip (Phase 2a W5, 2026-12-12).**
+    - **The finding:** at 32K, generation flipped from run to run between about 40 and 42.4 tok/s, in both arms of a paired check and over two runs. The flip is machine-wide, not tied to the code under test. The per-experiment canary rejected 24 runs but didn't track the state reliably.
+    - **May share a cause** with the reload spread and the transition effect above. These diagnostics record which state each 32K process is in.
+    - **Phase 3's 32K baseline waits for its cause** (decision of 2026-12-12).
 - **Out:** any change to summation order; speculative logic; the batch scheduler; grammar.
 - **Exit gate:**
   - **Bits:** byte-identical to 2a's capture at 4K and 32K, for 1–16 rows, including the multi-row head, in default and fast exact mode alike.
@@ -292,6 +296,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 
 - **Goal:** Reach MLX's decode efficiency without changing a bit (2026-12-11; llama.cpp parity is an intermediate checkpoint).
 - **Depends on:** 2b (2a's frozen capture and kernels, 2b's multi-row head).
+- **Baseline:** decode through `generate()` (Phase 2a W5). The 32K figure waits until 2b's diagnostics find the cause of the 32K two-state flip (decision of 2026-12-12).
 - **In,** ranked by expected gain (appendix; estimates overlap):
   1. A fused attention-input kernel: norm prologue, q|k|v, rope and paged KV write in 1 launch instead of 7 (≈1.3–2.0 ms per step).
   2. o projection and vocab head on the packed uint4 form (≈0.7 ms).

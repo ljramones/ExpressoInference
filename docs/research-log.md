@@ -1,0 +1,193 @@
+# ExpressoInference research log
+
+What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
+
+### 2026-12-12: Open: 32K generation flips between two states, about 40 and 42.4 tok/s, cause unknown
+- Evidence: in both arms of the 32K port checks, generation alternated run to run between about 40 and 42.4 tok/s, machine-wide. The canary didn't track it: 24 runs were rejected, and runs at both speeds had `ffn_down` canaries near 2,900 µs. Pairs where both arms ran at the same speed gave 0.996–1.002 (6 pairs).
+- Consequence: assigned to Phase 2b's diagnostics (32K reload spread, the 4K→32K transition). Phase 3's 32K baseline waits for its cause (the maintainer, 2026-12-12).
+- Record: W5 report (Speed, Decode baseline for Phase 3); port checks with the fix, 4K and 32K; overnight record 2026-12-12.
+
+### 2026-12-12: The SKINNY row-group port slowed one-row decode with a runtime offset in every activation address
+- Evidence: paired port against no port, 3 rounds: generate() 0.965× at 4K and 0.982× at 32K; the Slang SKINNY kernel took 17% more per step. `rowBase = group.y * QROWS` put a runtime `rowBase * lda` into every activation address, one-row pipelines included. Found by the paired port/no-port check; the campaign against pre-W5 couldn't isolate it.
+- Consequence: fixed with `rowBase = QROWS > 1 ? group.y * QROWS : 0` (`aa66d0d`, DynamisMLKernels #15), so one-row pipelines compile as before: 0.998× at 4K over 3 rounds, 0.994× and 0.995× at 32K.
+- Record: W5 report (Speed 3–4); port check and port checks with the fix (2026-12-12); DynamisMLKernels #15.
+
+### 2026-12-12: Returning the full logits row costs under 1% of decode
+- Evidence: on W5 with the fixed port, generate() (reads back only the token) and decode() (reads back 128,256 logits) differ by under 1%: 66.9 against 67.1 tok/s at 4K, 42.4 against 42.6 at 32K (fast state).
+- Consequence: the caveat that our decode figures carry a logits download no longer matters; the explainer's generation note says readback costs under 1% (ExpressoInference #20).
+- Record: W5 report (Decode baseline for Phase 3).
+
+### 2026-12-11: Pinned reference environments under `/tmp` get lost
+- Evidence: NNJava's Torch reference environment and the SmolLM2 weights lived under `/tmp` and were gone when W6 needed them; system Python has no Torch.
+- Consequence: NNJava's contract-v2 fixture regeneration and tier gates were blocked. The maintainer's rule: pinned environments live in a durable cache, with a committed lockfile and setup script, and weights recorded by hash and source revision.
+- Record: overnight record 2026-12-12 (W6-5).
+
+### 2026-12-11: W5's C2.2 routing made 16-token appends 6.0–9.5% slower
+- Evidence: W5 speed check against pre-W5, paired, 3 rounds: 16-token appends took 1.060× the time at 4K and 1.095× at 32K. C2.2 sends every pass of 16 rows or fewer to SKINNY, whose 16-row passes cost 13.9–17.5× one row.
+- Consequence: the maintainer kept C2.2 and had the banked R = 4 row groups and shuffle tree ported (DynamisMLKernels #15). 16-token appends then took 0.599× pre-W5's time at 4K and 0.756× at 32K.
+- Record: W5 report (Speed 1–2); W5 speed check and final campaign (2026-12-11).
+
+### 2026-12-11: W5's defaults raise decode 7–9% over pre-W5
+- Evidence: paired, 3 rounds per depth: decode 1.071× at 4K and 1.076× at 32K in the speed check; generate() 1.085× and 1.090× in the final campaign, which ran the unfixed port and so slightly understates them. Prompt processing 1.049× and 1.199×.
+- Consequence: the W5 defaults (C2.4 and C2.5 attention, C2.2 routing, device sampling) go to the maintainer's gate review in ExpressoInference #20.
+- Record: W5 report (Speed); W5 speed check and final campaign (2026-12-11).
+
+### 2026-12-11: Fast exact mode costs 2–7% of decode and is 2.7–3.4× slower on prompts
+- Evidence: fast exact against default, paired, 5 rounds: decode 0.928× at 4K and 0.976× at 32K (bar 0.85×); prompt throughput 0.368× and 0.295×, i.e. 2.7× and 3.4× slower; appends of 1–16 tokens 1.01–1.08× the time.
+- Consequence: D8's 15% decode bar is met at both depths, so fast exact can carry the cross-device claim; its prompt cost is published, not gated (D8).
+- Record: D8 campaign (2026-12-11); W5 report (Gates).
+
+### 2026-12-11: A matrix-unit GEMV can match a single-row kernel at 1 row (hypothesis disproved)
+- Evidence: in our harness, MLX's matrix-unit `qmv_mma` at 1 row takes 1.47× (q/o), 1.61× (up/gate) and 1.39× (down) the time of its single-row `qmv_fast`. Our prototype adds a separate 1.36–1.41× port gap; our compile settings cost nothing (1.00–1.03×).
+- Consequence: D9: GEMV choice by configuration, never by load. Single-stream decode runs a fixed-order 1-row kernel brought to `qmv_fast` level; amended the same day, the matrix-unit kernel serves only reliably multi-row configurations (batching, Phase 7; drafter speculation, Phase 9), and prompt lookup (Phase 4) stays scalar. The prototype is parked until Phase 4.
+- Record: matrix-unit SKINNY prototype notes (MLX reference in our harness); Phase 2a design D9.
+
+### 2026-12-11: A top-1,024 cap on top-p rarely binds at common settings
+- Evidence: 1,000 decode steps after the 4K prompt (trajectory drawn at T 0.7, top-p 0.9): the cap binds on at most 1% of steps at T ≤ 1.0 and p ≤ 0.95, on 10.7% at T 1.0 / p 0.99, 4.6–51% at T 1.2 and 56–100% at T ≥ 1.5; after the 32K prompt, never through T 1.2. A trajectory drawn at T 1 over the full vocabulary drifted into near-random text, where it bound on 19.2% at T 1.0 / p 0.95.
+- Consequence: the maintainer kept the cap: top-p without top-k is computed over the 1,024 most likely tokens, with this table in C2.7.
+- Record: W4 report (the top-p cap); cap probes at T 0.7 and T 1; Phase 2a design C2.7.
+
+### 2026-12-11: FP16 reconstruction beats TILED GEMM from 17 rows at equal accuracy
+- Evidence: GEMM-only over 8K (2026-12-10): −28% at 17 rows, −29% at 32, −31% at 64, −48% at 128, −51% at 256. llama.cpp gates at 17–256-row appends over 8K and 32K: 20/20 cells pass, worst KL 1.06e-4 against TILED's 1.02e-4, top-1 10/10 in both.
+- Consequence: D6: default-tier prefill-form passes of 17–511 rows reconstruct; engine appends of 17–256 rows then took 0.52–0.80× the time. D7: reconstruction becomes the default prefill precision, after it repeated bit for bit across processes; TILED moves to fast exact.
+- Record: W3 notes §15; overnight record 2026-12-11, step 2; D6 campaign and D7 repeatability check (2026-12-11).
+
+### 2026-12-11: MLX runs closest to its floor (86.1% at 4K), and its 1-row GEMV streams 430–475 GB/s against our ~250
+- Evidence: Llama 3.0 8B Q4_K_M at 4K: MLX 90.59 tok/s (86.1% of floor), Magnitude 84.10 (81.7%), llama.cpp b12977 78.54 (80.9%); none reaches the 90% that would have made Magnitude the anchor. MLX's Q4 GEMV: 432 GB/s at 4096×4096 as a dependent chain, 475 per GEMV in up→down pairs, 440–470 at 1 row in our harness; ours 244–342 single-row cold.
+- Consequence: Phase 3 anchors on MLX: its kernel structure, not its dequantization; Magnitude is the fusion reference (the maintainer). The parity target moves to MLX: Phase 3's gate is ≥ 85% of our floor, ≥ 82 tok/s at 4K and ≥ 47.5 at 32K, with llama.cpp parity an intermediate checkpoint.
+- Record: Part B anchor survey; overnight record 2026-12-11, step 3 (MLX dependent chain); matrix-unit SKINNY prototype notes (MLX reference).
+
+### 2026-12-11: Warm-cache kernel timings exceed the DRAM rate
+- Evidence: Part B, 4096×4096 Q4 GEMV at 1 row: MLX 1,010–1,013 GB/s warm against 503–512 cold; llama.cpp 463 warm against 389 cold. The measured DRAM stream read is 498.7 GB/s, so warm rates come from the system cache.
+- Consequence: per-kernel comparisons cycle at least 256 MiB of distinct weight copies so no call finds its weights cached, and the Phase 3 anchor uses cold rates.
+- Record: Part B anchor survey (per-kernel phase) and its preparation notes.
+
+### 2026-12-11: The 4K decode step's largest losses are Q/K/V/O GEMVs at ~250 GB/s and 1.5 ms of norm and RoPE dispatches
+- Evidence: ablation of the 14.81 ms/token step at 4K: FFN GEMVs 7.56 ms (about 450 GB/s), Q/K/V/O 3.03 ms (about 250 GB/s), attention + KV write 2.12 ms, norms + RoPE 1.51 ms (128 dispatches of about 12 µs), head + download 1.12 ms; the parts over-count by 0.52 ms.
+- Consequence: Phase 3 order (the maintainer): a fused QKV and MLX-structured small-shape GEMV (target about 450 GB/s), then norms and RoPE folded into neighbouring kernels with C2.3's rounding, then attention's in-engine gap.
+- Record: overnight record 2026-12-11, step 7; `docs/roadmap.md` (Phase 3, Order).
+
+### 2026-12-11: C2.4's in-engine overhead is dispatch latency (hypothesis disproved)
+- Evidence: standalone C2.4, 1 row, chained against independent: 34.0 against 34.7 µs at 4K, 275 against 281 µs at 32K. Rotating through 32 layers' KV adds about 8 µs at 4K. In the engine, attention + KV write takes 67 µs/layer at 4K and 329 at 32K, still 25 and 51 µs/layer above standalone rotating and chained.
+- Consequence: the gap grows with depth and stays in Phase 3, profiled per dispatch (Instruments) as the third item in its order.
+- Record: overnight record 2026-12-11, steps 6a–6c; `docs/roadmap.md` (Phase 3, Pre-work).
+
+### 2026-12-11: metal-flash-attention can't be timed: it needs private Metal intrinsics
+- Evidence: its generated kernel calls `__metal_simdgroup_async_copy_2d` and `__metal_wait_simdgroup_events`, which macOS 27's Metal compiler no longer declares. Replacing its async copies with plain loads would change what is measured.
+- Consequence: dropped from the reference list (the maintainer).
+- Record: overnight record 2026-12-11, step 8.
+
+### 2026-12-10: Multi-row SKINNY cost is per-row compute, not weight reads
+- Evidence: rows-per-load prototype: 2 rows cost 1.21–1.32× one row, but each further row adds about half a 1-row call (4 rows 2.0–2.3×, 8 rows 4.3–4.6×). R = 4 is best: 16 rows at 5.9–8.3× one row, against 13.9–17.5× today. The scalar ceiling is about 2.2× at 8 rows (llama.cpp's `mul_mv_ext`: 2.13× in Part B).
+- Consequence: R = 4 and, on 2026-12-11, a shuffle-tree variant (−4% to −21%) were banked; the maintainer stopped scalar SKINNY tuning in favour of a matrix-unit prototype. W5 later ported both (DynamisMLKernels #15).
+- Record: W3 notes §17–18; SKINNY rows probe; overnight record 2026-12-11, step 4.
+
+### 2026-12-10: The first timed cell in a process is unreliable
+- Evidence: cliff check at 32K: the first cell each process timed (16 rows, one pass) flipped between 251 and 270 ms, while the identical 16-row-pass cell held 251–254 ms in all four processes.
+- Consequence: the maintainer's rule: discard the first timed cell in every process; later probes and campaigns do.
+- Record: W3 notes §11 (cliff check).
+
+### 2026-12-10: C2.5 slows 17- and 32-row appends; AttentionF16 stays faster up to 48 rows
+- Evidence: W3 gate campaign: 17- and 32-row appends +5.0% / +3.9% over 8K and +16.5% / +12.9% over 32K. MLX's kernel gives a short pass 32 threadgroups that each walk every key; AttentionF16 splits keys over about 256. At 48 rows C2.5 takes 1.15× AttentionF16's time, at 49 rows 0.70–0.72× (8K and 32K).
+- Consequence: the maintainer's rule: segments of 17–48 rows keep AttentionF16 and C2.5 runs above 48, keyed on the segment's own row count (C2.2 amended). Re-gate: 17 and 32 rows within ±1% paired with identical bits; 64 rows −3.4% (8K) and −9.5% (32K).
+- Record: W3 notes §8, §12, §16; W3 report.
+
+### 2026-12-10: The 16→17-row cliff is TILED padding every pass to 64 rows, plus C2.5 attention at 32K
+- Evidence: 16 → 17 rows adds 54 ms (+25%) over 8K and 119 ms (+47%) over 32K. GEMM adds 46 ms at both (17–64 rows cost 231–255 ms GEMM-only); attention 7 ms and 73 ms. 16-row SKINNY passes are linear, about 185 ms each, so splitting into them wins only at 17 rows (crossover about 19–20).
+- Consequence: no 16-row-pass amendment; the work moved to cheaper GEMMs above 16 rows: the reconstruction measurement (D6) and multi-row SKINNY.
+- Record: W3 notes §11 (cliff check).
+
+### 2026-12-10: 8-row C2.5 tiles recover short-append speed (hypothesis disproved)
+- Evidence: bit-identical but slower than 32-row tiles in every cell: 17 rows over 8K 1,096 against 1,062 µs (AttentionF16 668); 32 rows over 32K 4,596 against 4,005 µs (AttentionF16 2,769). More threadgroups don't shorten each one's walk over every key.
+- Consequence: the 8-row entries were removed; short appends are routed instead (entry above).
+- Record: W3 notes §9.
+
+### 2026-12-10: The software exp costs MLX's prefill kernel 5.6–8.8% and buys nothing in default mode
+- Evidence: MLX's kernel forked under our rules, variants interleaved: contraction off ≈0%, precise exp2 ≈0%, software exp +5.6% to +8.8% per cell (+6.1% at the 32K chunk). Projected 32K prompt: 468 tok/s with the precise exp2, 457 with the software exp (+4.0% against +1.5% over the 450 bar).
+- Consequence: D5 amended (the maintainer): the software exp only where a mode promises cross-device identity (C2.4, C2.7, C2.8); C2.5 default mode, already device-specific through matrix units (D1), uses the precise hardware exp2.
+- Record: W3 notes §3, §4, §6.
+
+### 2026-12-10: Prefill attention is limited by K/V re-reads, so GQA packing would help (hypothesis disproved)
+- Evidence: MLX's kernel forked into our harness, 512-row chunks, 2–32 KV heads interleaved: 10.1–12.0 TFLOPS across 4K–32K keys with no knee. 4 MB and 537 MB of K/V per layer run at the same rate.
+- Consequence: the GQA-packed C2.5 variant was dropped (the maintainer).
+- Record: W3 notes §5.
+
+### 2026-12-10: MLX's own harness carries about ±12% clock-state noise
+- Evidence: a drift reference cell (8 KV heads, 4K keys, measured 12 times) moved between 10.5 and 13.3 TFLOPS. Cells landed on a few discrete levels (about 10.5, 11.3, 12.5 and 13.3) and each passed the 1% rule. MLX's apparent falloff past 16K keys came from these states.
+- Consequence: MLX kernels are judged as forks timed in our harness, not by MLX's own timings.
+- Record: W3 notes §1 and §5.
+
+### 2026-12-10: MLX's prefill attention is the fastest of the three engines
+- Evidence: causal TFLOPS at 512 rows over 4K keys: MLX 12.9–13.3, llama.cpp b12977 8.1 stock and 7.5 under our compile settings, AttentionF16 7.1. Over 32K: MLX 11.6–12.3, llama.cpp 8.1 / 7.5, AttentionF16 7.0.
+- Consequence: MLX's steel attention (v0.32.5, MIT) became C2.5 (the maintainer). W3 gate: 32K prompt 381.4 → 459.9 tok/s (+20.6%, bar 450), 4K +4.9%.
+- Record: W3 notes §1–2 (anchor campaign); W3 report.
+
+### 2026-12-10: A fixed 32K primer doesn't absorb the 4K→32K transition
+- Evidence: W2 campaign: after the discarded primer, both arms drifted up about 8% over the first three 32K rounds (AttentionF16 35.5 → 38.6 tok/s, C2.4 38.9 → 41.8). ABBA pairing kept every pair within 1.084–1.093.
+- Consequence: a stability warm-up replaces the primer (the maintainer): discard rounds until two consecutive rounds agree within 1%, and record the count per context.
+- Record: W2 report (Benchmark validity); W2 decode-step campaign.
+
+### 2026-12-10: Decode attention for 8 rows costs 4.15× one row at 32K
+- Evidence: C2.4 alone: 8 rows 4.15× one row's time and 16 rows 7.1× at 32K; 4 rows 2.5× at 4K. llama.cpp's structure shows the same.
+- Consequence: recorded for Phase 4 (the maintainer): the ≤ 1.1× verify-cost gate needs a shared-read multi-row kernel, or adaptive drafting that turns off at long context.
+- Record: W2 report (Speed); `docs/roadmap.md` (Phase 4, Risks).
+
+### 2026-12-10: C2.4 decode attention speeds engine decode 7.2% at 4K and 9.0% at 32K
+- Evidence: ABBA, 6 fresh processes per arm and depth: 60.64 → 65.00 tok/s at 4K (paired 1.068–1.079), 38.19 → 41.62 at 32K (paired 1.084–1.093). Profiled attention time −26.5% and −12.2%; the llama.cpp gates pass.
+- Consequence: DynamisMLKernels #9 merged; the engine ran C2.4 behind `-Dexpresso.attention=c24` (ExpressoInference #14) until W5 made it the default.
+- Record: W2 decode-step campaign (2026-12-10); W2 report.
+
+### 2026-12-10: Harness method alone moves kernel ratios by up to 1.5×
+- Evidence: the adopted C2.4 kernel measured 0.92–1.49× of llama.cpp's own `test-backend-ops` figures depending only on submission method: bursty or synchronous submissions let the clocks drop, and long sustained runs throttle. A same-harness A/B against the stripped llama.cpp structure gave 0.94–1.05 in all 8 cells.
+- Consequence: adaptation costs are judged by a same-harness A/B against a stripped reference; ratios across harnesses carry a method caveat.
+- Record: W2 design notes §15 (results of the night of 2026-12-10); W2 report (Benchmark validity).
+
+### 2026-12-09: llama.cpp's fixed-order decode attention is row-invariant (hypothesis disproved; pinning NE = 2 fixes it)
+- Evidence: in the fixed-order fork, 11,455–14,144 of 16,384 outputs differed between 4-row passes and rows alone: the tuning table picks lanes per key (NE) by row count and GPU family. With NE pinned, 0 differ. NE = 2 runs 1 row at 34.3 µs (4K) and 288 µs (32K), equal to the best; multi-row is 12–18% behind the tuned reference at 32K; FP64 error stays at a few u.
+- Consequence: C2.4 fixes NE = 2 for every row count and device (the maintainer); 2a's multi-row acceptance becomes "measured and recorded".
+- Record: W2 design notes §14–15.
+
+### 2026-12-09: Anchoring on llama.cpp beat first-principles design: a fixed order costs its kernel 0–2%
+- Evidence: three first-principles rounds gave exact kernels at 2.9–17× and 2–6× today's paths, then about 1.07–1.1× at 1 row; the derived C2.4 ran 1.5–3.1× llama.cpp's kernel. llama.cpp's vec kernel with its four hardware-order sums replaced by fixed trees ran 0.98–1.02× the original (one outlier at 1.10).
+- Consequence: method changed to anchor-and-fork (the maintainer): C2.4 adopts llama.cpp's vec-kernel arithmetic with fixed trees, and later kernels start from a timed reference.
+- Record: W2 design notes §10–13.
+
+### 2026-12-09: Pipelining the shuffle speeds up the paired GEMV mapping (hypothesis disproved)
+- Evidence: W1 campaign 3 at 4K against 0.1.x: paired −1.0% decode, pipelined −1.8%, so pipelined was 0.8% slower where a gain of over 1% was required. The loss sits in SKINNY, the kernel with the most live state per thread.
+- Consequence: paired ships on 32-wide-SIMD devices and 16 × 1 elsewhere (DynamisMLKernels #7); 4K decode is 0.5–1.3% below 0.1.x.
+- Record: W1 report (Speed).
+
+### 2026-12-09: The first 32K run after a block of 4K runs is about 50% slow
+- Evidence: W1 campaigns 1–2: every kernel ran +47–58% slow in that run, 3 of 3 times; later 32K runs in the same block were normal.
+- Consequence: the maintainer's rule: a run whose canary kernels (ones the experiment doesn't change) deviate over 5% from their per-depth median is invalid; a discarded 32K primer precedes each 32K block; the effect is a Phase 2b diagnostic.
+- Record: W1 report (Benchmark validity); Phase 2a design (C2.1 campaigns 1–3).
+
+### 2026-12-09: A pairwise in-unit sum rescues the 8-accumulator GEMV order (hypothesis disproved)
+- Evidence: at k = 4096, 8 accumulators sit at 0.490× the sequential chain's mean error (bar 0.5×); the pairwise in-unit sum gives 0.489×. Each lane's chain across units dominates, so error follows the accumulator count, not the thread count.
+- Consequence: C2.1 uses 16 accumulators (0.434× / 0.326× mean / max at k = 4096, 0.309× / 0.235× at k = 14336), and the thread mapping stays outside the contract (the maintainer).
+- Record: W1 report (Admission); Phase 2a design §3c and order-check candidates table.
+
+### 2026-12-09: KV pool placement sets 32K attention speed (hypothesis disproved)
+- Evidence: re-allocating the 32K KV pool 12 times in one process: attention-only steps 11.20–11.26 ms (0.5% spread). 8 full engine reloads in one JVM: 24.44–24.98 GPU ms/token (2.9%), the same spread as separate processes; the rare slow state didn't appear in 20 runs.
+- Consequence: Phase 2b's segment design takes no pre-touching or early reservation on this evidence; since the spread follows each reload, 2b records the 32K reload spread before and after removing scratch allocation.
+- Record: Phase 1 KV placement probe (2026-12-09); `docs/roadmap.md` (Phase 2b).
+
+### 2026-12-09: Some fresh 32K processes run 3–7% slow for their whole life, whatever ran before them
+- Evidence: 22 cooled 32K processes: 18 at 24.53–25.30 GPU ms/token, 4 at 25.85–26.69 (7.8% spread, 2.9% without them), each slow in all four cycles. ABBA: medians 37.99 tok/s after a 4K run, 38.09 after a 32K run. Cooled runs were slower than back-to-back ones (38.09 against 38.78).
+- Consequence: the maintainer closed Phase 1 and moved the 32K spread (5.92%) and smooth-fit criteria to Phase 2b's gate; 32K comparisons need a stated protocol (ABBA, several processes per arm, medians).
+- Record: Phase 1 diagnostics, `bench/results/2026-12-09-m4max/diagnostics/`; overnight record 2026-12-09 §A2.
+
+### 2026-12-09: Phase 1 baseline: decode at 64–68% of the memory floor, against 81–85% for llama.cpp and MLX
+- Evidence: ours 61.5 tok/s (63.6% of floor) at 4K and 38.0 (68.0%) at 32K; llama.cpp b12977 78.4 (81.2%) and 47.3 (84.6%); MLX 0.32.5 88.9 (85.0%) and 49.8 (85.1%). Floors use a measured 498.7 GB/s.
+- Consequence: Phase 1 closed (the maintainer, 2026-12-09); later speed gates are stated in tok/s against this record.
+- Record: Phase 1 campaign 2, `bench/results/2026-12-09-m4max/` (ExpressoInference PR #5).
+
+### 2026-12-08: DynamisGPU 2.0 slowed 32K decode by 3% (hypothesis disproved: mostly thermal throttling)
+- Evidence: back-to-back campaign 4 showed 32K decode 2.96% slower on 2.0 (31.91 against 32.88 tok/s). Per-dispatch profiles found the same 1.17.1 build 18% slower in a later run, every kernel moving together. With a 90 s idle before each run (campaign 7), the gap was about 0.8% over three clean pairs.
+- Consequence: every timing run since starts after a 90 s idle, and a cold first pair is discarded; no kernel release was made for the residual.
+- Record: 32K regression study (campaigns 4–7).
+
+### 2026-12-08: CI jobs on the benchmark machine slow timing runs
+- Evidence: in the 32K regression study's campaign 5, two runs that overlapped CI builds decoded at 25.6 and 27.6 tok/s; the same build without overlap ran 31.7–32.7. The GPU lock keeps CI off the GPU, not off the CPU.
+- Consequence: `bench/run.py` marks a run invalid when a runner job overlapped it or its idle (ExpressoInference PR #5); campaign drivers wait while CI runs and repeat a run that CI started during (the maintainer, 2026-12-11).
+- Record: 32K regression study (campaign 5); overnight record 2026-12-09 §A4.

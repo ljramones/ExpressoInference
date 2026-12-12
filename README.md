@@ -42,6 +42,8 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 *Dates are projections from the pace so far, revised at each phase gate, not commitments. Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
 
+What the measurements found along the way, including the hypotheses they disproved, is in the [research log](docs/research-log.md).
+
 ## Why ExpressoInference
 
 Most local LLM engines can give different answers to the same question. The reason isn't randomness: the GPU adds numbers up in a different order depending on how busy it is or how the work happens to be split, and in floating-point arithmetic a different order can give a different result. One changed digit early in an answer changes every word after it.
