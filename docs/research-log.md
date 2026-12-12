@@ -2,6 +2,21 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
+### 2026-12-12: C2.4 and C2.5 read a flat page table, not a segment table (assumption disproved)
+- Evidence: 2a's plan had attention address pages through a page → (segment, page) table, so that 2b's KV segments wouldn't edit the kernels. Both kernels read `(table[j / pageSize] · kvHeads + kvHead) · pageSize + j % pageSize` from one KV buffer per layer, with no segment field. `PagedKvCache` fixes its page count when it is created.
+- Consequence: amendment C was restated. 2b grows each layer's pool by reallocating and copying, geometrically and one layer at a time, and reserves up front when a request's maximum length is known. There are no segments and no kernel change. Growth invalidates recorded steps that bind the old pools, and the gate covers bits and replay across a growth, the pause, and forks. 2a's "pages are reached through the segment table" item is superseded.
+- Record: Phase 2b in the roadmap (amendment C, restated 2026-12-12).
+
+### 2026-12-12: The portable parameter block is 128 bytes, too small for per-row sampler settings
+- Evidence: DynamisGPU reports `maxParameterBytes` 128 on native Metal and 4,096 on MoltenVK, and Vulkan guarantees only 128 bytes of push constants. The sampler's per-row settings take 32 bytes a row, 512 bytes for 16 rows.
+- Consequence: rows that share settings put them, with each row's position, in a 124-byte block, asserted at 16 rows or fewer per dispatch. Rows with different settings use a ring of buffers, one per encode in flight. Phase 7's batching makes that the main path, so both paths are built and gated separately.
+- Record: Phase 2b in the roadmap (no scratch allocation, sampler settings).
+
+### 2026-12-12: NNJava's exact tier is bit-identical to a CPU twin built from DynamisMLKernels' twins
+- Evidence: a Java twin of the Q4-FP16-LONG exact tier matches the GPU (Metal, reproducible mode) byte for byte on all 41 rows of a 512-token prompt and 40 decode steps. It composes `QuantizedGemm.reference`'s order, `AttentionF16.reproducibleReference`, `DecodeAttention.reference`, `Norms.fixedRsqrt` with the fixed RMS order, and `ReproducibleMath.sigmoid`. Breaking one piece (TILED decode, a double-precision rsqrt, fma in the norm's sum, unrounded projection inputs, `Math.exp` in SiLU, interleaved RoPE) leaves 0 or 1 of 40 rows identical. No SiLU input reached the subnormal band (lowest −25.9). The CPU twin runs the trajectory in about 3 s.
+- Consequence: option (c) holds. The exact tier's gate is byte equality with the twin, and torch becomes a tolerance check (top-1 and KL). Coverage is being extended across the C2.2 prompt boundaries and a C2.4 partition change, and to MoltenVK and lavapipe, before the gate is wired in.
+- Record: NNJava exact-tier twin (2026-12-12).
+
 ### 2026-12-12: Validation-interaction failures only show up in a validation-mode run (method lesson)
 - Evidence: DynamisMLKernels 0.2.0's candidate passed every local fidelity run, then failed CI's Apple validation job. DynamisGPU 2.1.0 refuses over-budget pipelines at creation, and Metal shader validation about doubles a kernel's group-shared memory, so a threadgroup-memory test errored only there. A full local validation run with CI's environment reproduced it exactly; a single-test run did not. Metal validation needs `MTL_SHADER_VALIDATION=1` and `MTL_DEBUG_LAYER=1`. MoltenVK validation uses the Vulkan SDK's validation layer with Metal validation off, as CI runs it.
 - Consequence: the release checklist runs the full conformance script locally in validation mode, on Metal and MoltenVK with CI's settings, before a release PR. The test was fixed, and 0.2.0 shipped with the same bundle bytes.
