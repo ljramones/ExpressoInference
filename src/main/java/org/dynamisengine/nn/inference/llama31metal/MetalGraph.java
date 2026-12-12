@@ -105,9 +105,24 @@ final class MetalGraph implements AutoCloseable {
     private void growFor(List<Rows> segments) {
         int need = 0;
         for (var segment : segments) need = Math.addExact(need, cache.pagesNeeded(segment.sequence(), segment.count()));
+        growFor(need);
+    }
+
+    /**
+     * Admission (Phase 2b): the pages for {@code tokens} more positions of {@code seq}, without writing KV, growing the
+     * pools if needed; {@link KvCapacityException} before any change when they don't fit under the ceiling.
+     */
+    void admit(PagedKvCache.Sequence seq, int tokens) {
+        int need = cache.pagesNeeded(seq, tokens);
+        growFor(need);
+        cache.admit(seq, tokens);
+    }
+
+    private void growFor(int need) {
         var stats = cache.stats();
-        if (need <= stats.free()) return;
         int pages = stats.pages(), used = pages - stats.free();
+        if (used + need > maxPages) throw new KvCapacityException(need, maxPages - used, maxPages, PAGE_BYTES);
+        if (need <= stats.free()) return;
         int target = Math.min(maxPages, Math.max(2 * pages, used + need));
         if (target <= pages) return;   // at the ceiling: reserve reports the shortage
         var pause = cache.grow(target);
@@ -180,6 +195,17 @@ final class MetalGraph implements AutoCloseable {
      * than are free. {@code initialTokens == capacity} reserves up front, as when the maximum length is known.
      */
     MetalGraph(GpuDevice device, Gguf file, int capacity, int initialTokens, boolean allowReconstruction, boolean fastExact) {
+        this(device, file, capacity, initialTokens, Long.MAX_VALUE, allowReconstruction, fastExact);
+    }
+
+    /** Bytes of one KV page across every layer: K and V, FP16. */
+    static final long PAGE_BYTES = 32L * 2 * KV * PAGE * HD * 2;
+
+    /**
+     * As above, with the pools' ceiling in bytes (Phase 2b): growth stops at {@code ceilingBytes / PAGE_BYTES} pages
+     * (or the capacity's pages when that is less), and {@link #admit} refuses beyond it with {@link KvCapacityException}.
+     */
+    MetalGraph(GpuDevice device, Gguf file, int capacity, int initialTokens, long ceilingBytes, boolean allowReconstruction, boolean fastExact) {
         this.device = device;
         this.file = file;
         this.fastExact = fastExact;
@@ -206,7 +232,8 @@ final class MetalGraph implements AutoCloseable {
         prefillAttention = fastExact ? null : prefillAttention(device);
         sampler = Sampler.create(device);
         if (initialTokens < 1 || initialTokens > capacity) throw new IllegalArgumentException("initial tokens outside 1.." + capacity);
-        maxPages = Math.ceilDiv(capacity, PAGE);
+        maxPages = ceilingBytes == Long.MAX_VALUE ? Math.ceilDiv(capacity, PAGE) : Math.toIntExact(ceilingBytes / PAGE_BYTES);
+        if (maxPages < Math.ceilDiv(initialTokens, PAGE)) throw new IllegalArgumentException("the KV ceiling is below the initial pools");
         cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(initialTokens, PAGE)));
         float[] factors = file.floats("rope_freqs.weight");
         if (factors.length != HD / 2) throw new IllegalArgumentException("RoPE factor count");
