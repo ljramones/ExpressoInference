@@ -244,11 +244,33 @@ public final class LlamaModel implements AutoCloseable {
         return openSession(loadPrecision);
     }
 
-    /** Opt in to an independent session sharing this model's page pool and owner thread. */
+    /** Opt in to an independent session sharing this model's page pool and owner thread, with the default seed 0. */
     public synchronized Session openSession(PrefillPrecision precision) {
+        return openSession(precision, DEFAULT_SEED);
+    }
+
+    /**
+     * Opt in to an independent session with its own default seed: {@link Session#generate(int[], int, double)} draws
+     * with it, and its forks derive theirs from it (Phase 2b, restated 2026-12-11).
+     */
+    public synchronized Session openSession(PrefillPrecision precision, long seed) {
         requireOpen();
         checkPrecision(precision);
-        return register(graph.sequence(), precision);
+        return register(graph.sequence(), precision, seed);
+    }
+
+    /** A root session's default seed unless one is given. */
+    public static final long DEFAULT_SEED = 0;
+
+    /**
+     * The default seed of a session's n-th fork (n from 1): SplitMix64's finalizer of {@code parent + n * 0x9E3779B97F4A7C15}.
+     * Forks without explicit seeds draw differently; the same parent seed and fork number give the same seed.
+     */
+    static long forkSeed(long parent, int fork) {
+        long z = parent + fork * 0x9E3779B97F4A7C15L;
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
     }
 
     private void checkPrecision(PrefillPrecision precision) {
@@ -258,8 +280,8 @@ public final class LlamaModel implements AutoCloseable {
         }
     }
 
-    private Session register(PagedKvCache.Sequence seq, PrefillPrecision precision) {
-        Session session = new Session(seq, precision);
+    private Session register(PagedKvCache.Sequence seq, PrefillPrecision precision, long seed) {
+        Session session = new Session(seq, precision, seed);
         sessions.add(session);
         return session;
     }
@@ -455,18 +477,28 @@ public final class LlamaModel implements AutoCloseable {
         private final PrefillPrecision precision;
         private PendingQuestion pending;
         private GenerationTiming lastGeneration;
+        private final long seed;
+        private int forks;
 
-        private Session(PagedKvCache.Sequence sequence, PrefillPrecision precision) {
+        private Session(PagedKvCache.Sequence sequence, PrefillPrecision precision, long seed) {
             this.sequence = sequence;
             this.precision = precision;
+            this.seed = seed;
         }
 
-        /** Fork the committed prefix. The cache copies a shared partial page on its first write. */
+        /** This session's default seed: {@link #generate(int[], int, double)} draws with it. */
+        public long seed() { return seed; }
+
+        /**
+         * Fork the committed prefix. The cache copies a shared partial page on its first write. The fork's default seed
+         * is derived from this session's and the fork's number ({@link LlamaModel#forkSeed}), so forks that don't pass a
+         * seed draw differently, and replaying the same forks in the same order reproduces them.
+         */
         public Session fork(PrefillPrecision precision) {
             synchronized (LlamaModel.this) {
                 usable();
                 checkPrecision(precision);
-                return register(graph.fork(sequence), precision);
+                return register(graph.fork(sequence), precision, forkSeed(seed, ++forks));
             }
         }
 
@@ -552,6 +584,11 @@ public final class LlamaModel implements AutoCloseable {
                 System.arraycopy(result,0,outputs,first,local.length);
             }
             return outputs;
+        }
+
+        /** {@link #generate(int[], int, double, long, int...)} with this session's default seed ({@link #seed()}). */
+        public int[] generate(int[] prompt, int maxNewTokens, double temperature) {
+            return generate(prompt, maxNewTokens, temperature, seed);
         }
 
         /**
