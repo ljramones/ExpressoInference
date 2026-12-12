@@ -124,4 +124,35 @@ class W5HardwareTest {
             }
         }
     }
+
+    /**
+     * C2.6, the prefill contract: the same input with the same chunking gives the same bits, in both numeric modes. Two
+     * sessions prefill the same 700 tokens (passes of 512 and 188 rows); their logits and the next three decodes are
+     * equal. Another chunking (300 + 400) may differ, since C2.6 doesn't promise prefill/chunking invariance; its
+     * largest logit difference is printed for the record.
+     */
+    @Test void sameInputAndChunkingGiveTheSameBits() throws Exception {
+        var file = Path.of(System.getProperty("nnjava.test.gguf"));
+        int[] ids = prompt(700, 13);
+        for (var mode : LlamaModel.NumericMode.values()) {
+            try (var model = LlamaModel.open(file, 1024, mode)) {
+                float[][] first = new float[4][], second = new float[4][], other = new float[4][];
+                for (float[][] run : new float[][][] {first, second}) {
+                    try (var s = model.session()) {
+                        run[0] = s.prefill(ids);
+                        for (int i = 1; i < 4; i++) run[i] = s.decode(1000 + i);
+                    }
+                }
+                for (int i = 0; i < 4; i++) assertArrayEquals(first[i], second[i], mode + ": same chunking, output " + i);
+                try (var s = model.session()) {
+                    s.append(java.util.Arrays.copyOf(ids, 300));
+                    other[0] = s.append(java.util.Arrays.copyOfRange(ids, 300, 700), 399)[0];
+                    for (int i = 1; i < 4; i++) other[i] = s.decode(1000 + i);
+                }
+                double worst = 0;
+                for (int i = 0; i < 4; i++) for (int j = 0; j < first[i].length; j++) worst = Math.max(worst, Math.abs(first[i][j] - other[i][j]));
+                System.out.printf("C2.6 %s: chunking 512+188 against 300+400, largest logit difference %.6f%n", mode, worst);
+            }
+        }
+    }
 }
