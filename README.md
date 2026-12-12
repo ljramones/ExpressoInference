@@ -16,18 +16,20 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 ## Roadmap and status
 
-**Where we are (2026-12-12):** Phase 2a, the deterministic foundation, is closing: same-device determinism and batch invariance (up to 16 tokens per pass) proven in the engine, plus a fast exact mode for identical results across devices. Next: the serving foundation (2b), then decode speed to MLX parity.
+**Where we are (2026-12-12):** Phase 2a, the deterministic foundation, is done: same-device determinism, and batch invariance proven in the engine on every row of passes of up to 16 tokens at 4K and 32K, plus a fast exact mode for identical results across devices. Next: the serving foundation (2b), then decode speed to MLX parity.
 
 | | Decode 4K / 32K | Prompt 4K / 32K |
 |---|---:|---:|
-| Now (defaults, M4 Max) | 64 / 42 tok/s | 722 / 461 tok/s |
+| Now (defaults, M4 Max) | 65 / 41 tok/s | 723 / 467 tok/s |
 | Target (MLX parity) | ≥ 82 / 47.5 | 888 / 533 |
+
+*Now: 0.2.0 as published, decode through `generate()`, medians of 5 runs on the 32K protocol (2026-12-12). At 32K, decode has flipped between two states from run to run (about 40 and 42.4 tok/s); Phase 2b's diagnostics look for the cause.*
 
 | Phase | What | Status | Date |
 |---|---|---|---|
 | 1 | Baseline and benchmarks | Done | 2026-12-09 |
-| 2a | Deterministic kernels, contract v2, fast exact mode | Closing | 2026-12-12 |
-| 2b | Serving foundation (KV segments, masks, zero allocation) | Next | ~2026-12-14 |
+| 2a | Deterministic kernels, contract v2, fast exact mode | Done | 2026-12-12 |
+| 2b | Serving foundation (KV growth, masks, zero allocation) | Next | ~2026-12-14 |
 | 3 | Decode speed to MLX parity | Planned | ~2026-12-17 |
 | 4 | Prompt-lookup speculation (parallel with 3) | Planned | ~2026-12-17 |
 | — | Prompt processing to MLX parity | Planned | ~2026-12-20 |

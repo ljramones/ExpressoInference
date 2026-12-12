@@ -2,6 +2,21 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
+### 2026-12-12: The 32K two-state flip did not appear in the 2a gate campaign
+- Evidence: W7-3 (published 0.2.0 against PR #5, 5 ABBA pairs per depth): all 16 runs at 32K, warm-ups included, stayed in one state, with decode at 41.1–41.95 tok/s. Every run held a wake assertion on AC in High Power mode, with no thermal limits; the display was off for every 32K run but the first. At 4K, mixed runs (one cycle below 97% of the arm's best) clustered while the display was on and the maintainer was at the machine, but the four warm-ups with the display on were all in the fast state.
+- Consequence: one campaign without the flip neither confirms nor rules out a power-state cause. The 2a gate was judged on per-pair ratios, which don't depend on the flip. Phase 3's 32K baseline still waits for the cause; 2b's diagnostics look for it (proposed: alternate display-on and display-off blocks overnight).
+- Record: `phase2a/w7-3-2026-12-12/` (summary.md, power-join.md).
+
+### 2026-12-12: Idle sleep disconnected a CI runner mid-job (method lesson)
+- Evidence: the benchmark Mac idles to sleep after 1 minute on AC (`pmset sleep 1`). It slept at 13:55 during a DynamisMLKernels CI run, and the Apple validation job lost its runner. That was first misread as CPU starvation.
+- Consequence: every unattended run, including CI waits and overnight campaigns, holds a wake assertion (`caffeinate -i -s`); campaign drivers refuse to start without one (`require_wake_assertion.sh`); the release checklist says so.
+- Record: release checklist ("Unattended runs hold a wake assertion").
+
+### 2026-12-12: CI's Apple validation jobs failed on Metal compiler-service crashes, not on the code (method lesson)
+- Evidence: at 17:15 and 17:17, MTLCompilerService crashed 33 times (SIGSEGV in `MTLCompilerObject::patchReflection`, under `MTL_SHADER_VALIDATION=1`, macOS 26A434). Two jobs in different repos failed with "dg_pipeline_create_specialized: Unknown Metal failure". The same suite under the same settings passed locally, 2,525 of 2,525, and both jobs passed on rerun. The jobs held the GPU lock throughout and overlapped no other GPU work.
+- Consequence: when a validation job fails with "Unknown Metal failure" at pipeline creation, check `~/Library/Logs/DiagnosticReports` for MTLCompilerService crashes in the job's window before debugging the code, then rerun.
+- Record: `phase2a/mtlcompiler-crash-2026-12-12/`; DynamisMLKernels #17 and NNJava #24 reruns.
+
 ### 2026-12-12: C2.4 and C2.5 read a flat page table, not a segment table (assumption disproved)
 - Evidence: 2a's plan had attention address pages through a page → (segment, page) table, so that 2b's KV segments wouldn't edit the kernels. Both kernels read `(table[j / pageSize] · kvHeads + kvHead) · pageSize + j % pageSize` from one KV buffer per layer, with no segment field. `PagedKvCache` fixes its page count when it is created.
 - Consequence: amendment C was restated. 2b grows each layer's pool by reallocating and copying, geometrically and one layer at a time, and reserves up front when a request's maximum length is known. There are no segments and no kernel change. Growth invalidates recorded steps that bind the old pools, and the gate covers bits and replay across a growth, the pause, and forks. 2a's "pages are reached through the segment table" item is superseded.
