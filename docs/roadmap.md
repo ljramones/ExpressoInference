@@ -209,7 +209,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Batch invariance:** with 1–16 packed rows, every row is bit-identical to its solo computation at 4K and 32K.
   - **GEMV order:**
     - every GEMV, including the vocab head, uses the one m ≤ 16 order, and its decode effect is recorded;
-    - per shape, on captured 8B operands, the order check finds the new order's mean and max error each ≤ 0.5× those of a sequential chain (u·Σ|a||b|), at k = 4096 and k = 14336. The measured values are recorded in contract v2;
+    - aggregated per shape class (W1's pre-stated rule), on captured 8B operands, the order check finds the new order's mean and max error each ≤ 0.5× those of a sequential chain (u·Σ|a||b|), at k = 4096 and k = 14336. The measured values are recorded in contract v2;
     - DynamisMLKernels 0.2.0 (contract v2) is released;
     - NNJava's references are regenerated, and its tier gates pass on v2.
   - **Attention:**
