@@ -14,6 +14,38 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 ![How a request moves through ExpressoInference: CPU tokenizer and prefill chunking, a GPU forward pass of 1 to 512 rows through all 32 layers (RMSNorm, Q/K/V projections, RoPE, KV write and attention, O projection, RMSNorm, fused up/gate SwiGLU, down projection, then the final RMSNorm and LM head), the CPU sampler and stop check, with each generated token fed back as one decode row](docs/images/inference-engine.png)
 
+## Roadmap and status
+
+**Where we are (2026-12-12):** Phase 2a, the deterministic foundation, is done: same-device determinism, and batch invariance proven in the engine on every row of passes of up to 16 tokens at 4K and 32K, plus a fast exact mode for identical results across devices. Next: the serving foundation (2b), then decode speed to MLX parity.
+
+| | Decode 4K / 32K | Prompt 4K / 32K |
+|---|---:|---:|
+| Now (defaults, M4 Max) | 65 / 41 tok/s | 723 / 467 tok/s |
+| Target (MLX parity) | ≥ 82 / 47.5 | 888 / 533 |
+
+*Now: 0.2.0 as published, decode through `generate()`, medians of 5 runs on the 32K protocol (2026-12-12). At 32K, decode has flipped between two states from run to run (about 40 and 42.4 tok/s); Phase 2b's diagnostics look for the cause.*
+
+| Phase | What | Status | Date |
+|---|---|---|---|
+| 1 | Baseline and benchmarks | Done | 2026-12-09 |
+| 2a | Deterministic kernels, contract v2, fast exact mode | Done | 2026-12-12 |
+| 2b | Serving foundation (KV growth, masks, zero allocation) | Next | ~2026-12-14 |
+| 3 | Decode speed to MLX parity | Planned | ~2026-12-17 |
+| 4 | Prompt-lookup speculation (parallel with 3) | Planned | ~2026-12-17 |
+| — | Prompt processing to MLX parity | Planned | ~2026-12-20 |
+| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-22 |
+| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-25 |
+| 7 | Batching and serving | Planned | ~2026-12-29 |
+| 8 | Structured output | Planned | ~2027-01-01 |
+| 9 | Drafter speculation | Planned | ~2027-01-04 |
+| 10 | Mixture-of-experts models | Planned | ~2027-01-08 |
+| 11 | gpt-oss | Planned | ~2027-01-11 |
+| 12 | Hybrid linear-attention models | Planned | ~2027-01-15 |
+
+*Dates are projections from the pace so far, revised at each phase gate, not commitments. Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
+
+What the measurements found along the way, including the hypotheses they disproved, is in the [research log](docs/research-log.md).
+
 ## Why ExpressoInference
 
 Most local LLM engines can give different answers to the same question. The reason isn't randomness: the GPU adds numbers up in a different order depending on how busy it is or how the work happens to be split, and in floating-point arithmetic a different order can give a different result. One changed digit early in an answer changes every word after it.

@@ -1,0 +1,652 @@
+# ExpressoInference roadmap
+
+The phase plan: each phase's goal, dependencies, scope, exit gate and relative size. It is updated at every phase gate,
+and the README's "Roadmap and status" section summarises it with projected dates. Sizes compare phases with one another
+and carry no time estimate; the README's dates are projections from the pace so far, not commitments.
+
+## Order and dependencies
+
+| # | Phase | Depends on | Relative size |
+|---|---|---|---|
+| 1 | Measurement and public benchmark baseline (**closed 2026-12-09**) | — | M |
+| R | Tag NNJava, ExpressoInference and NNJavaBridge 0.1.0 (**done 2026-12-09**) | 1; NNJava `metal-q4-fixed` re-baselined | S |
+| 2a | Determinism foundation: the window for changing summation order | 1 | L |
+| 2b | Serving foundation (order-preserving) | 2a | M |
+| 3 | Decode efficiency to parity (order-preserving only) | 2b | M–L |
+| 4 | Speculative I: prompt-lookup drafter | 2b | M |
+| 5 | General llama | 1, 2b, 3 | L |
+| 6 | Families: Qwen3 dense, Gemma 3 | 5 | M–L |
+| 7 | Batched decode across sessions, within the invariance width | 2b, 4, 5 | M |
+| 8 | Structured output | 2b, 4, 7 | M |
+| 9 | Speculative II: Llama 3.2 1B drafter | 4, 5, 7 | M |
+| 10 | MoE: Qwen3-30B-A3B, then Mixtral | 6, 7 | L |
+| 11 | gpt-oss (added 2026-12-11) | 10 | L |
+| 12 | Hybrid linear attention: Qwen3.5, Qwen3-Next (added 2026-12-11) | 6 (dense hybrids); 10 (MoE hybrids) | L |
+| LC | Long context: quantized KV cache, opt-in (added 2026-12-11) | 7 | M |
+| QT | Track: quant-type coverage, cross-cutting (added 2026-12-11) | per format | per format |
+| — | Deferred: CUDA / DGX Spark; MLA; dynamic sparse attention | — | prerequisites only |
+
+Sizes compare phases with one another (S < M < M–L < L) and carry no time estimate. Phase 4 depends only on Phase 2b, so it could run alongside Phase 3 if a second implementation track becomes available.
+
+**Phase record.** No durations are estimated. As each phase completes, record its actual dates and how many gate attempts it took.
+- **Gate attempt:** one complete evaluation of the phase's exit gate (a gate campaign or review) that ended in pass or fail.
+- **Start:** the date work on the phase began. **Gate:** the date the gate passed or the maintainer closed the phase.
+
+| # | Start | Gate | Gate attempts | Notes |
+|---|---|---|---:|---|
+| 1 | 2026-12-08 | 2026-12-09 | 2 | Campaign 1 (2026-12-08/09) failed the two timing criteria, and the harness was fixed (PR #4). Campaign 2 (2026-12-09) passed everything except the 32K timing criteria, which the maintainer moved to Phase 2b. |
+| R | 2026-12-09 | 2026-12-09 | 3 | NNJava `v0.1.0` (`c9aa0b1`), ExpressoInference `v0.1.0` (`32f9a09`) and NNJavaBridge `v0.1.0` (`a351605`) published. Every bundle was reproducible and leak-scanned, and every download verified. NNJava took 3 attempts: build-info wasn't reproducible and the verifier missed a module, then a scratch path was found. The bridge took 2 (bundle README title). Along the way: the DynamisGPU rename fixes, the home-path guard in all six repos, and the bounds derived from the spread across orders. |
+| 2a | 2026-12-09 | 2026-12-12 | 1 | GO from the maintainer 2026-12-09. Design rules added at the start: the per-operation admission thresholds and a partition count set by key count. W1 (the C2.1 GEMV order) done 2026-12-09: DynamisMLKernels #7, `phase2a/w1-report.md`; 4K decode 0.5–1.3% below 0.1.x. Released DynamisMLKernels `v0.2.0` and ExpressoInference `v0.2.0`; the contract v2 captures frozen in both modes. Gate passed 2026-12-12 on the published 0.2.0: decode 1.059× (4K) and 1.073× (32K) PR #5, 32K prompt 466.8 tok/s. |
+| 2b | — | — | — | |
+| 3 | — | — | — | |
+| 4 | — | — | — | |
+| 5 | — | — | — | |
+| 6 | — | — | — | |
+| 7 | — | — | — | |
+| 8 | — | — | — | |
+| 9 | — | — | — | |
+| 10 | — | — | — | |
+
+**What the 2026-12-08 revision added beyond the addendum:**
+- **The attention kernel takes the later families' parameters from the start:** head dim 64/128/256, any GQA group, and a key window for Gemma 3's sliding-window layers. Without them, Phase 6 would need another versioned window.
+- **The device sampler keys its draws on absolute position,** so Phase 4 can accept draft tokens while they match the sampler's draw and keep sampled output byte-identical to plain decode. For a deterministic drafter this accepts exactly as often as rejection sampling.
+- **Phase 4's verify-cost gate covers k ≤ 4 drafts, not k ≤ 8.** Past about 5–9 rows, a SKINNY pass on this GPU stops being limited by memory bandwidth and becomes limited by compute.
+- **Segmented KV (amendment C) needs a way for kernels to reach several buffers.** DynamisGPU's Metal backend has no argument buffers (CODE: bindless descriptors exist only in `dynamis-gpu-vulkan`).
+
+**What the 2026-12-09 revision adds** (the maintainer's decisions on the overnight hand-off and the second review):
+- **Phase 2 splits into 2a and 2b.**
+  - **2a** holds everything that changes summation order, and its gate closes amendment A's window.
+  - **2b** holds the order-preserving serving pieces, gated on byte identity with 2a's capture.
+- **2a defines one m ≤ 16 GEMV order** (appendix item 6, lanes per row) for every GEMV, including the vocab head. 2b's multi-row head reproduces 2a's per-row bits. This removes the structural cap on Phase 3's speed gate.
+- **2a rewrites prefill attention.** At 32K most of the time-to-first-token gap to MLX is attention (85.9 s against 61.4 s), and outside a versioned window it can't change. Prefill GEMM stays out.
+- **2a's sampler is Gumbel-max,** with counter-based noise keyed on (seed, absolute position, token id). Temperature, top-k, top-p and masks are applied before the argmax. A drafter that samples with the same noise keeps output byte-identical and is accepted almost as often as a sampled draft under rejection sampling (Phase 9).
+- **2b's KV segment design waits for a placement probe:** does the 32K slow state follow the KV allocation within one process? 2b's gate also takes over Phase 1's 32K stability criteria.
+- **Phase 3's speed gate is restated in tok/s against the PR #5 record,** with a written fallback.
+- **Phase 7:**
+  - a draft-width policy for speculation inside the shared 16-row budget;
+  - a gate that throughput with lookup on is never below lookup off;
+  - an optional prefix index that reuses only full, chunk-aligned prefill pages.
+- **Phase 9 uses the coupled drafter** and drops the opt-in rejection-sampling mode.
+
+### Phase 1: Measurement and public benchmark baseline
+
+- **Status: closed 2026-12-09 (the maintainer).**
+  - **Record:** campaign 2 at `4a31202`, published in ExpressoInference PR #5 (`bench/results/2026-12-09-m4max`).
+  - **Passed:**
+    - the reproducible tables;
+    - byte identity at 4K and 32K;
+    - every oracle and tokenizer gate;
+    - `Q4-FP16-LONG`;
+    - cooled stability at 4K (0.81%).
+  - **Moved to Phase 2b's gate:**
+    - cooled spread at 32K (5.92%);
+    - the smooth fit (24K +2.19%, 28K +2.97%, 32K −2.16%).
+  - **Why they moved:** both come from per-process variation at 32K, which the diagnostics characterize but do not explain.
+  - **Added beyond the plan:** a CI-overlap validity check (runner `_diag` logs).
+- **Goal:** One command produces the public, reproducible tables that every later gate uses. The three products are then ready to tag.
+- **Depends on:** nothing.
+- **In:**
+  - **Harness:**
+    - **Engines:** ours, llama.cpp and MLX.
+    - **Depths:** 1K, 2K, 4K, 8K, 16K and 32K, plus depths off the benchmark set.
+    - **Method:** ABBA pairing in two modes: cooled (90 s idle before each run) and sustained (back to back).
+    - **Validity checks:** AC power, sleep, CI overlap, GPU lock.
+    - **Reports:** decode, prompt processing, time to first token, inter-token latency (p50/p95), load time and memory high-water.
+  - **Run metadata (decision 8):**
+    - **Recorded per run:** power mode (from `pmset -g`), macOS build, machine, cool-down, and every input's SHA-256.
+    - **Power mode:** runs outside High Power are refused. When this plan was written, `pmset` reported `powermode 0` (Automatic); High Power is now set for use on AC.
+  - **Durable oracle (amendment D):**
+    - **llama.cpp:** built from a pinned source commit, with the build recipe and binary SHA-256 recorded.
+    - **MLX:** mlx and mlx-lm versions and the model revision pinned.
+    - **Tokenizer parity:** repoint the test at the source build. Today `src/test/tokenizer/verify.py:12-18` requires the Homebrew `libllama.dylib` with SHA `aef3e6fe…`, which is gone, and `Llama3CharacterClasses.java` cites `b1b770d9`.
+  - **Publication (decision 5):** model SHA-256s and download steps, never weights. This M4 Max only.
+  - **Engine observability API:** time to first token, inter-token latency, per-step GPU time (`profile()`) and KV high-water.
+  - **Per-kernel floor table:** probed stream bandwidth and launch cost, rotating weight copies so they don't stay cached, with the default and reproducible tiers side by side. That publishes the cost of exactness.
+  - **De-gate `longPagedDecode`:** extend it to every depth where it's valid, with byte-equality tests across depths, or delete it.
+  - **Release preparation (decision 7):**
+    - close `Q4-FP16-LONG` by tier (decision 3; question 1);
+    - add release tooling to ExpressoInference: a reproducible bundle like the runtime releases;
+    - pin DynamisMLKernels 0.1.0 in NNJava's manifest and fix the `release-guide.md` pins;
+    - build NNJavaBridge CI against pinned upstream commits instead of floating `main`;
+    - correct the stale 32K claim in `runtime.md`.
+- **Out:**
+  - kernel optimization beyond de-gating;
+  - new models;
+  - Magnitude's kernel probes (amendment E).
+- **Exit gate:**
+  - **Reproducible tables:** one command regenerates every table from SHA-256-pinned inputs in High Power mode, with metadata.
+  - **Stability:** cooled decode varies by ≤ 1% across repeats, with sustained numbers reported beside them.
+  - **No depth-specific routes:** decode at every depth from 1K to 32K lies within 2% of a smooth fit.
+  - **Bits unchanged:** 4K and 32K outputs stay byte-identical to today's frozen capture.
+  - **Oracle:** tokenizer parity and every llama.cpp gate pass against the source-built llama.cpp.
+  - **`Q4-FP16-LONG` closed** in NNJava's manifest, with both tier gates passing in CI.
+- **Risks:**
+  - **Throttling:** High Power mode may not remove sustained throttling. Sustained numbers would then stay 10–15% below cooled, and both get published.
+  - **Oracle drift:** a source build can differ from the Homebrew bottle. The stored reference fixtures stay as recorded and are only re-verified.
+  - **Depth coverage:** the fast long-decode route was qualified only at benchmark depths, so extending it needs equality tests at new depths.
+- **Size (relative):** M.
+
+### Release 0.1.0 (after Phase 1's gate)
+
+- **Goal:** Consumers can depend on NNJava, ExpressoInference and NNJavaBridge without building from source (decision 7).
+- **Depends on:**
+  - Phase 1;
+  - NNJava's `metal-q4-fixed` re-baselined with a documented bound (decision of 2026-12-09). The FP64 per-operation check passed; the change is NNJava PR #16, to merge.
+  - ExpressoInference PR #5 (the Phase 1 baseline), to merge.
+- **In:**
+  - tag 0.1.0 in dependency order: NNJava, then ExpressoInference, then NNJavaBridge;
+  - publish GitHub bundles, double-built and SHA-verified like the runtime releases;
+  - NNJavaBridge pins the two released bundles.
+- **Exit gate:**
+  - two builds produce identical assets;
+  - the published downloads verify;
+  - the bridge's single-process test passes against the released bundles.
+- **Risks:** NNJava's `release_support.py` may surface checks other than `Q4-FP16-LONG`.
+- **Size (relative):** S.
+
+### Phase 2a: Determinism foundation (the window for changing summation order)
+
+- **Status: closed 2026-12-12 (the maintainer).**
+  - **Record:** ExpressoInference `v0.2.0` (`fe41aef`) on DynamisMLKernels `v0.2.0` and DynamisGPU 2.1.0, as published; the frozen captures `4k-engine-v2`, `32k-engine-v2` and their fast exact twins.
+  - **Passed:**
+    - decode no slower than PR #5 on the 32K protocol: median pair ratios 1.0591 (4K) and 1.0734 (32K), 5 ABBA pairs each, ±1.6%;
+    - prompt bars: 722.7 tok/s at 4K, 466.8 tok/s at 32K (time to first token 70.2 s);
+    - batch invariance on every row of passes of 1–16 rows from 1–8 sessions, at 4K and 32K prefixes, in both modes (a 17-row control differs);
+    - the llama.cpp gates and tokenizer parity, byte-identical captures in both modes;
+    - NNJava's tiers on the released bundles: throughput and FP32 KV, and the exact tier bit-identical to its CPU twin on Metal, MoltenVK and lavapipe.
+  - **Moved to Phase 2b:** the cause of the 32K two-state flip. It did not appear in the gate campaign (every 32K run in one state), so the campaign neither confirms nor rules out the power-state hypothesis it logged.
+
+- **Goal:**
+  - make every reduction order that existing models keep: batch invariance for 1–16 rows, one m ≤ 16 GEMV order, the decode and prefill attention kernels, and the sampler's draw;
+  - re-qualify and freeze the capture that every later phase gates on.
+- **Depends on:** 1 (harness, pinned oracle for re-qualification, the PR #5 baseline).
+- **In:**
+  - **Invariance width of 16 rows (amendment B):**
+    - **any pass of 16 rows or fewer** (decode, verify, batched decode, prefill remainders, short appends and question groups) runs SKINNY and the new decode attention, with no device-profiled cutoff;
+    - **above 16 rows:** decode-form rows run as 16-row SKINNY passes, and prefill-form rows run TILED (or the 512-row FP16 reconstruction) with prefill attention. The prefill contract covers them (amended 2026-12-09);
+    - **recorded, not contracted:** an append of 1–16 tokens writes KV bits identical to one-at-a-time decode;
+    - **speed:** 1-, 4- and 16-token appends at 4K and 32K are no slower than today;
+    - row-equality tests for 1–16 rows at 4K and 32K, in every row position;
+    - a design note on loads wider than 16 rows. Recommendation: split them into 16-row passes, and build a TILED variant that sums in SKINNY order only if Phase 7 measures a need. Past about 16 rows, decode is no longer bandwidth-bound, so the extra width buys little.
+  - **One m ≤ 16 GEMV order for every GEMV (appendix item 6):**
+    - **Design:** 8–16 lanes per row with threadgroup-staged activations, defined once for every GEMV including the vocab head, and used for 1–16 rows.
+    - **Expected gain:** about 0.3 ms per step at 4K.
+    - **Released as a versioned contract (decided 2026-12-09):**
+      - It ships in DynamisMLKernels 0.2.0 as fixed-order contract v2, succeeding `q4_0-fp16-input-fixed-block-sums-v1`. There is no engine-only variant: one library, one set of fixed-order semantics.
+      - The change is scoped to the quantized GEMVs where possible, so NNJava's FP32 `GemmF16` path is not disturbed a second time.
+      - NNJava regenerates its references, and both consumers re-qualify.
+    - **Admission per operation (decided 2026-12-09):** the new order is measured against FP64 on real operands with the order-check tool (NNJava `docs/evidence/q4-fixed-fp32-kv-2026-12-09/order-check/`, to move into DynamisMLKernels), in units of u·Σ|a||b|, before any end-to-end re-baseline.
+      - **Rule (relative; corrected 2026-12-09):** per shape, the candidate order's mean and max error must each be ≤ 0.5× those of a single sequential chain over the same operands.
+      - **Shapes reported:** k = 4096 (q, k, v and o; up/gate; vocab head) and k = 14336 (down).
+      - **Why relative:** normalized error grows with chain length (measured orders fit roughly √k), so an absolute bound calibrated at k ≈ 540 would depend on the shape.
+      - **Recorded in contract v2:** the candidate's and the chain's mean, p99 and max per shape.
+  - **Attention decode, written once (amendment A):**
+    - **Kernel structure:** coalesced key reads, no in-loop barriers, key batches at fixed positions, and 1–16 query rows.
+    - **Partition count (decided 2026-12-09):** a function of key count only, never of the device. For example, power-of-two steps from 16 up to 128 partitions as the key count grows.
+      - This keeps the order deterministic and device-independent, while keeping parallelism at long context.
+      - A fixed 16 partitions would leave about 8K keys per partition at 128K.
+      - The step boundaries are part of contract v2, and tests cover keys on both sides of each boundary.
+    - **Shape parameters for every planned family:** head dim 64, 128 or 256; any GQA group; a key window [start, end) for sliding-window layers. 8B specializations are allowed only if byte-equal to the generic kernel.
+    - **Order depends only on key count and position,** so decode, verify and batched rows produce the same bits.
+    - **Segment indirection from the start:** pages are addressed through a page → (segment, page) table, so Phase 2b's segments don't edit the kernel.
+      - **Not built (found 2026-12-12):** C2.4 and C2.5 index a flat page table into one KV buffer per layer. Amendment C was restated so that 2b needs no segments (Phase 2b).
+    - **Expected gain:** about 1.2 ms per step at 4K and 1.45 ms at 32K (appendix).
+  - **Prefill attention:**
+    - **Why now:** amendment A allows order changes only inside a versioned window. Doing it in v2 avoids opening a v3 just for prefill.
+    - **The gap is mostly attention:** our prefill cost per token grows by 1.17 ms from 4K to 32K; MLX's grows by 0.75 ms (PR #5).
+    - **Scope:** the kernel is rewritten with the decode kernel's shape parameters.
+    - **Matrix units allowed (D1, 2026-12-09):** default mode may use SIMD-group matrix units, recorded in contract v2 as a device-order exception. This is same-device deterministic, consistent with decision 2. Fast exact mode uses the fixed-order portable flash.
+    - **Out of scope:** prefill GEMM, which improves later only through result-preserving tile and threadgroup tuning.
+  - **Prefill contract:**
+    - **Committed:** a token's KV bits depend on the token history and the prefill chunking. The same input with the same chunking gives the same bits, and a test shows it.
+    - **Not committed:** invariance between prefill and decode, because it needs SKINNY order at large row counts. Its cost is measured and documented.
+  - **Precision of intermediates at fusion boundaries (decided 2026-12-09):** values crossing a fused-kernel boundary stay FP16, rounded in registers, as today. For example, the fused up/gate kernel rounds the up projection to FP16 before the gate uses it.
+    - **Recorded in contract v2:** these are the rounding points Phase 3's fused kernels must reproduce, and that its byte-equality tests against the unfused composition check.
+  - **Fast exact mode:** for m ≤ 16, use SKINNY (already FIXED), the new attention kernel and fixed-order norms, replacing reproducible mode's TILED pinning. Measure its decode cost at 4K and 32K against decision 2's 15% bar.
+  - **Device sampler:**
+    - **Draw:** Gumbel-max with counter-based noise over the full vocabulary, keyed on (seed, absolute position, token id). Temperature, top-k, top-p and masks are applied to the logits before the argmax.
+    - **Why it belongs in the window:** the draw fixes every seeded sampled output, so changing it later would change them all.
+    - **What the shared noise buys:** a drafter that samples with the same noise is accepted whenever it draws the target's token (Phase 9), so acceptance approaches that of a sampled draft under rejection sampling.
+    - **Literature, to verify before citing:** this is believed to be "drafter-invariant speculative decoding" (Daliri, Musco and Suresh, 2024), with P(match) ≥ (1 − TV)/(1 + TV).
+    - **Modes:** argmax, temperature, top-k and top-p on the device. Logits readback becomes optional.
+  - **Re-qualification:** every llama.cpp gate at 4K and 32K, then freeze the new capture.
+- **Out:**
+  - Phase 2b's order-preserving pieces: the multi-row head, KV growth, masks, fork seeds, zero allocation;
+  - prefill GEMM work;
+  - speculative logic, the batch scheduler and grammar;
+  - Phase 3's speedups.
+- **Exit gate:**
+  - **Batch invariance:** with 1–16 packed rows, every row is bit-identical to its solo computation at 4K and 32K.
+  - **GEMV order:**
+    - every GEMV, including the vocab head, uses the one m ≤ 16 order, and its decode effect is recorded;
+    - aggregated per shape class (W1's pre-stated rule), on captured 8B operands, the order check finds the new order's mean and max error each ≤ 0.5× those of a sequential chain (u·Σ|a||b|), at k = 4096 and k = 14336. The measured values are recorded in contract v2;
+    - DynamisMLKernels 0.2.0 (contract v2) is released;
+    - NNJava's references are regenerated, and its tier gates pass on v2.
+  - **Attention:**
+    - a query row gets the same bits alone, in a verify pass and in a batch;
+    - the partition count is a function of key count alone: the same under the M4 Max and portable profiles, and pinned by tests on both sides of each step;
+    - pages are reached through the segment table (superseded 2026-12-12: the table is flat, one buffer per layer, and amendment C no longer needs segments).
+  - **Prefill:**
+    - 32K prompt processing ≥ 450 tok/s, giving a time to first token ≤ 73 s (PR #5: 381.6 tok/s, 85.9 s). Accepted 2026-12-09 as derived. It means "match MLX's prefill attention, GEMM unchanged": a linear-plus-quadratic fit puts MLX's attention at about 28 s at 32K, ours at about 1.5× that, and our linear (GEMM) part at about 42–44 s.
+    - 4K prompt processing no slower than PR #5 (687 tok/s).
+  - **Re-qualification:** every llama.cpp gate and tokenizer parity pass, and the new capture is frozen.
+  - **Speed:** default-mode decode is no slower than PR #5 at 4K or 32K, using the 32K protocol.
+  - **Fast exact mode:**
+    - bit-identical across Metal, MoltenVK and the CPU reference at the kernel level, on 8B shapes;
+    - its decode cost at 4K and 32K is recorded;
+    - cross-device identity is claimed only if the cost is ≤ 15% at both.
+  - **Device sampler:**
+    - its tokens equal a CPU reference of the same sampler across 10,000 seeded draws in each mode;
+    - host overhead per token is ≤ 0.2 ms (0.5–1.2 ms today).
+- **Risks:**
+  - **Attention is the largest single change.** Anything it misses, such as a head dim, windows or a scale convention, would need another versioned window (v3), with full re-qualification. Mitigation: design in Phase 6's parameters now.
+  - **Prefill attention widens the window.** If its speed gate misses, the window still closes at 2a's gate, and prefill attention stays at what 2a delivered.
+  - **The GEMV order reaches NNJava** through DynamisMLKernels' FIXED tier and NNJava's reference generator. It is decided: contract v2 in DynamisMLKernels 0.2.0, with both consumers re-qualifying. The per-operation order check keeps that re-baseline cheap.
+  - **Fixed-position key batches** may cost some speed at short contexts.
+  - **Fast exact mode may miss 15%.** The claim then stays same-device, which is decision 2's agreed fallback, not a failure.
+- **Size (relative):** L.
+
+### Phase 2b: Serving foundation (order-preserving)
+
+- **Goal:**
+  - add the serving pieces later phases need, each gated on byte identity with 2a's capture;
+  - reach the long-context timing stability that Phase 1 did not.
+- **Depends on:** 2a (capture, attention kernels, GEMV order, sampler).
+- **Before 2b starts (2026-12-11):** confirm that C2.5 reads KV through the segment table.
+  - **Checked 2026-12-12:** it doesn't. C2.4 and C2.5 read `(table[j / pageSize] · kvHeads + kvHead) · pageSize + j % pageSize` from one buffer per layer, with no segment field. Amendment C is restated below to need no kernel change.
+- **In:**
+  - **Placement probe, before the KV design:**
+    - **Method:** in one process, allocate and free the 32K KV pool N times and time attention decode after each allocation.
+    - **Question:** do timings split into slow and fast groups within one process?
+    - **What follows:** the KV design (early reservation, pre-touching) uses the answer.
+    - **First run (2026-12-09):**
+      - **KV re-allocation alone:** re-allocating the 32K KV pool 12 times on one device gave attention-only steps of 11.20–11.26 ms (0.5% spread). Where the KV pool sits in memory doesn't change attention's own speed.
+      - **Full reloads:** 8 full engine reloads inside one JVM gave 24.44–24.98 GPU ms per token (37.8–38.9 tok/s, 2.9% spread). The core spread follows each reload, not the process.
+      - **The rare slow state didn't appear** in any of the 20 runs; the campaign saw it in 4 of 22. The one profiled pair puts it in how dispatches overlap, which an attention-only probe can't see. Its cause stays open.
+      - **For the KV design:** pre-touching and early reservation aren't supported by this evidence yet.
+  - **Multi-row vocab head:** up to 16 rows read the head once, reproducing 2a's per-row bits. It is fixed-order scalar, serving decode and Phase 4. Whether batching and the drafter need a matrix-unit head is decided with that configuration in Phase 7.
+  - **KV growth (amendment C, restated 2026-12-12):** no segments and no kernel change. Each layer keeps one pool buffer, and C2.4 and C2.5 keep reading a flat page table.
+    - **Why not segments:** (segment, page) entries would need an addressing change in both attention kernels, and DynamisGPU's Metal backend has no argument buffers. One buffer per layer also fits: a 100 GB ceiling split over Llama 3.1 8B's 32 layers is about 3 GB per layer, far below the 86.6 GB buffer maximum.
+    - **Up front:** when a request's maximum length is known at the start (the usual case), the engine reserves that capacity then.
+    - **Growth:** a sequence that outruns its reservation grows the pools geometrically, by reallocating and copying (bit-exact).
+      - **One layer at a time,** so the extra memory at any moment is one layer's pool (about 0.5 GB at 128K for Llama 3.1 8B), not a second copy of the cache.
+      - **Up to a configurable ceiling;** past it, a typed refusal.
+    - **Recorded steps:** growth moves the pool buffers, so it invalidates every recorded step that binds the old ones: NNJava's throughput-tier replay now, the engine's replay in Phase 3.
+    - **Forks:** a fork's flat table is the shared prefix's full pages plus its own, in the same per-layer buffer. A partly filled last page is copied, bit-exact, on its first write. `PagedKvCache` already works this way.
+    - **Where the code goes:** `PagedKvCache` is in DynamisMLKernels, with a page count fixed at creation, so growth is a DynamisMLKernels change.
+  - **Device logit masks and bias,** with −∞ allowed; Phase 8 builds on them. Their order is fixed in C2.7 (2026-12-11): mask and bias apply to the raw logits before scaling by 1/T.
+    - **No sampler shader change (decided 2026-12-12):** the logits become fl(l + bias) before the sampler, with −∞ in place of the bias at masked tokens. For finite logits this gives C2.7's bits exactly. The logits are asserted finite, and a bias of +∞ or NaN is refused.
+    - **The neutral bias is −0.0,** since x + (−0.0) = x for every x, while −0.0 + (+0.0) = +0.0.
+    - **The add follows the logit's final rounding:** in the vocab head's epilogue only if it is a separate add after the GEMV's last rounding, never seeding the accumulator or contracted into an FMA. Otherwise a small separate kernel.
+    - **Gate:** sampled tokens bit-identical to C2.7's reference order, in both modes.
+  - **Seeds on fork (restated 2026-12-11):** a default seed per session; `fork` derives a child's default as hash(parent seed, fork number). An explicit seed passed to `generate` overrides it.
+  - **No scratch allocation** per dispatch in steady-state decode, including the device sampler: it allocates about 7 scratch buffers per `encode` today, which W5's `generate()` calls every token. Its scratch is cached.
+    - **Sampler settings (decided 2026-12-12):** no host-written buffer shared between encodes.
+      - **In 2b, every row goes through a ring** of host-written buffers, one per encode in flight, each reused only after its encode completes. Phase 7's batching makes this the main path, so it is built and gated as a full path. Its private scratch is cached per shape.
+      - **Rows that share settings, in DynamisMLKernels 0.2.1 (Phase 3):** the settings and each row's position go in the dispatch's parameter block: 36 B existing, 24 B of settings, 16 positions of 4 B, 124 B in all, within the 128 B every backend allows. An assert keeps a dispatch at 16 rows or fewer. It changes the sampler's shaders, so it waits for 0.2.1's shader rebuild, and it is measured against the ring baseline Phase 3 takes.
+      - **Gate, for each path separately:** sampled tokens and logits bit-identical before and after, with several encodes in flight.
+  - **DynamisMLKernels at a pinned commit (decided 2026-12-12):** the sampler and `PagedKvCache` live in DynamisMLKernels. 2b's changes there are Java only, merged to its `main`, and the engine's CI builds DynamisMLKernels at a pinned commit, as it did through 2a W1–W5, until 0.2.1 publishes them in Phase 3.
+    - **Proof that no shader changed:** at every pinned commit, a manifest hash of the GPU jar's shader resources (every `.metal`, `.spv` and kernel properties file) equals 0.2.0's. The bundle hash can't serve, since it covers the Java classes too.
+  - **Diagnostic: reload spread before and after removing scratch allocation.** The leading suspect for the 32K variation is attention's per-step scratch allocations: at least 2 per layer per step, growing with the split count at long context, and allocator state differs on every reload. Record the 32K reload spread before and after this item lands. If the spread collapses, the cause is found.
+  - **Diagnostic: the transition effect (Phase 2a W1, 2026-12-09).**
+    - **The finding:** the first 32K run after a block of 4K runs ran every kernel about 50% slow (+47–58% on RoPE, attention and RMS norm alike) in **3 of 3** blocks, across two W1 campaigns. Later 32K runs in the same block were normal. So this is systematic, not random.
+    - **Fits Phase 1's slow 32K processes:** the earlier ABBA test didn't attribute them to the previous workload, but it didn't test this transition.
+    - **Candidate:** the first large allocation after a smaller run, for example the 32K KV pool and scratch after 4K-sized processes.
+    - **The KV growth work tests it:** alternate 4K and 32K processes, record the first 32K run's per-kernel times, and compare with and without up-front reservation and cached scratch.
+    - **Until it's explained:** benchmark campaigns run one discarded 32K primer before each 32K block.
+  - **Diagnostic: the 32K two-state flip (Phase 2a W5, 2026-12-12).**
+    - **The finding:** at 32K, generation flipped from run to run between about 40 and 42.4 tok/s, in both arms of a paired check and over two runs. The flip is machine-wide, not tied to the code under test. The per-experiment canary rejected 24 runs but didn't track the state reliably.
+    - **May share a cause** with the reload spread and the transition effect above. These diagnostics record which state each 32K process is in.
+    - **Phase 3's 32K baseline waits for its cause** (decision of 2026-12-12).
+- **Out:** any change to summation order; speculative logic; the batch scheduler; grammar.
+- **Exit gate:**
+  - **Bits:** byte-identical to 2a's capture at 4K and 32K, for 1–16 rows, including the multi-row head, in default and fast exact mode alike.
+  - **KV:**
+    - an idle engine reserves no more than its initial pools;
+    - under a 100 GB ceiling, 150 sessions at 4K and 20 at 32K allocate;
+    - past the ceiling the engine returns a typed refusal;
+    - logits are bit-identical across a growth event, in default and fast exact mode;
+    - replay across a growth event: the recorded steps that bind the old pools are invalidated, and the output equals a run without growth;
+    - the growth pause is measured and reported at 32K and 128K;
+    - a forked sequence's logits equal the same tokens prefilled unforked, bit-identical, in both modes, at C2.4 and C2.5 lengths.
+  - **Long-context stability (moved from Phase 1, restated 2026-12-09):**
+    - measured through `generate()`, Phase 3's figure of record: the median of N cooled 32K processes reproduces across two independent sets of N, with N and the tolerance sized for about a 5% false-failure rate at the spread measured then (today's spread: about 12 processes at 1%, or 5 at 1.6%);
+    - decode at every depth from 1K to 32K lies within 2% of a smooth fit;
+    - the 32K reload spread is recorded before and after scratch allocation is removed.
+  - **Forks:** forks without explicit seeds draw different tokens, and the same explicit seed gives identical output.
+  - **Allocation:** a counter test shows zero allocations per decode step.
+- **Risks:**
+  - **The variation may outlive scratch allocation.** If the spread stays after allocation-free decode, the medians-across-sets criterion still holds as a measurement standard, but the cause stays open.
+  - **Growth pauses:** each growth copies the pools layer by layer. Geometric growth and up-front reservation keep growth rare, and the gate reports the pause.
+- **Size (relative):** M.
+
+### Phase 3: Decode efficiency to parity (order-preserving only)
+
+- **Goal:** Reach MLX's decode efficiency without changing a bit (2026-12-11; llama.cpp parity is an intermediate checkpoint).
+- **Depends on:** 2b (2a's frozen capture and kernels, 2b's multi-row head).
+- **Baseline:** decode through `generate()` (Phase 2a W5). The 32K figure waits until 2b's diagnostics find the cause of the 32K two-state flip (decision of 2026-12-12).
+- **In,** ranked by expected gain (appendix; estimates overlap):
+  1. A fused attention-input kernel: norm prologue, q|k|v, rope and paged KV write in 1 launch instead of 7 (≈1.3–2.0 ms per step).
+  2. o projection and vocab head on the packed uint4 form (≈0.7 ms).
+  3. FFN and final norms folded into the GEMV prologues, reproducing the 256-thread `DG_GROUP_REDUCE` and the FP16 rounding (≈0.35–0.45 ms).
+  4. uint4 loads in `gemm_q4k_kv`.
+  5. A concurrent dispatch encoder with buffer barriers in DynamisGPU, after a launch-cost probe (≈0.2–0.7 ms).
+  6. Command replay (`GpuRecording`) for the decode step.
+  7. A repacked-weight cache keyed by GGUF SHA-256 and kernel version, for load time.
+
+  Every kernel takes shapes as parameters (amendment F). The 8B fused kernels become specializations the planner selects.
+
+  **Fused-kernel rule (2026-12-09).** Every fused kernel declares its rounding points: where it rounds to FP16, or to 2a's chosen intermediate precision. Those points must match the unfused graph. Each fused kernel also has a byte-equality test against the unfused composition, following the existing `fusedFfnMatchesDependentSkinnyWithRoundedUp` pattern.
+- **Out:**
+  - any change in reduction order (8–16 lanes per row moved to Phase 2a);
+  - new models;
+  - batching.
+- **Exit gate:**
+  - **Bits:** outputs byte-identical to the Phase 2a capture at 4K and 32K, for 1–16 rows.
+  - **Shape parameters:** each specialization is byte-equal to its generic kernel on 8B shapes, and the generic kernels pass on the 1B, 3B and 70B shapes.
+  - **Speed (2026-12-11): decode at ≥ 85% of our own memory floor**, which is what MLX measures (85–86% of its floor): **≥ 82 tok/s at 4K and ≥ 47.5 tok/s at 32K** on Llama 3.1 8B Q4_K_M, cooled, with the 32K figure under the 32K protocol and the same campaign rules. Sustained numbers are reported.
+    - **Intermediate checkpoint:** llama.cpp parity, ≥ 78 tok/s at 4K and ≥ 45 tok/s at 32K (the original gate, set before MLX and Magnitude were measured).
+    - **Measured on the shipped defaults (2026-12-11):** the engine as W5 ships it, with no opt-in flags.
+    - **Against PR #5's floors:** 80.7% and 80.5%.
+    - **llama.cpp in the same record:** 78.4 and 47.3 tok/s.
+    - **Fallback:** if the order-preserving work lands short, Phase 3 passes at its measured figure, provided it is ≥ 75 tok/s at 4K, and publishes that figure.
+  - **Launches:** ≤ 7 dispatches per layer.
+  - **Load:** a warm load takes ≤ 3 s from the repack cache.
+- **Risks:**
+  - **The speed bar may still be missed.** With lanes per row moved into 2a, there's no structural cap, but the appendix's estimates overlap. The written fallback applies.
+  - **Concurrent encoders** need new DynamisGPU API (a 2.x minor release) and careful hazard tracking.
+  - **Compiler variance:** the Metal compiler can change between macOS updates, which is why run metadata records the OS build.
+- **Size (relative):** M–L.
+- **Anchor (2026-12-10, refined in the W2 review):** decided by per-kernel comparisons where the engines expose them (Q4_K GEMV at k = 4096 and 14336; dispatches per token), not by end-to-end % of floor on a hybrid model. Phase 3 doesn't wait on Magnitude's upstream: the default is llama.cpp, re-evaluated if Magnitude's announced Apple Silicon decode lands. **Result (2026-12-11): MLX.** On Part B's primary cell (Llama 3.0 8B Q4_K_M, 4K), MLX reaches 86.1% of its floor, Magnitude 81.7% and llama.cpp 80.9%. MLX's 4096×4096 GEMV runs at 432 GB/s as a dependent chain, against our ~250. Take MLX's kernel structure, not its dequantization; Magnitude is the fusion reference.
+- **Order (2026-12-11), from the 4K decode budget:**
+  1. Q/K/V/O: a fused QKV GEMV and an MLX-structured small-shape GEMV (target about 450 GB/s; about 250 today).
+     - **Made precise by D9 (2026-12-11):** the GEMV is one fixed-order 1-row kernel (C2.1), anchored on MLX `qmv_fast`'s structure and brought to its level (about 440–470 GB/s at 1 row). It serves single-stream decode in both modes. Today's SKINNY is 1.61–1.79× behind `qmv_fast` at q/o, up/gate and down alike, so the FFN shapes gain from the same kernel.
+  2. Norms + RoPE: the norm folded into the next GEMV and RoPE into the QKV output, with C2.3's rounding.
+  3. Attention's in-engine gap: an Instruments profile per dispatch.
+- **Pre-work (W2 review):** settle the in-engine attention overhead (+59% at 4K, +13% at 32K over standalone) with three checks: a dependent-chain standalone timing, a 4K engine step with attention skipped, and a standalone loop rotating through 32 layers' KV. **Done (overnight 2026-12-11):** chaining changes nothing, and cold KV adds about 8 µs at 4K. The engine still spends about 25 µs/layer (4K) and 51 µs/layer (32K) more than standalone C2.4 rotating and chained, a gap that grows with depth. Attention + KV write is 2.14 ms/token at 4K (14%) and 10.51 ms at 32K (45%).
+
+### Phase 4: Speculative I, prompt-lookup drafter
+
+- **Goal:** Faster decode on work grounded in the input (edits, code, summaries that quote, agent tool output), with output byte-identical to plain decode.
+- **Depends on:** 2b. It needs batch-invariant verify rows, the multi-row head, the Gumbel-max sampler and attention for 1–16 query rows. It doesn't need Phase 3.
+- **In:**
+  - **Drafter:** n-gram lookup over the prompt and the generated tokens, with no weight reads.
+  - **Verify:** append k+1 ≤ 16 rows through Phase 2a's rows and 2b's multi-row head.
+  - **Accept and rollback:** on-device accept, KV rollback via `truncate`, and an adaptive draft width with an off switch when acceptance is low.
+  - **Sampled decoding:** accept while each draft token equals the token the Gumbel-max sampler draws from the target logits. For a deterministic drafter such as prompt lookup, this accepts with the same probability as rejection sampling, and the output equals plain sampled decode.
+  - **Corpora:** public workload sets, pinned by SHA-256 before any measurement: one grounded in the input, one with no matches.
+  - **Multi-row attention traffic (2026-12-10):** defined and measured here (retired from W2): bytes read per verify pass against 1–16 rows.
+  - **GEMV path (D9 as amended, 2026-12-11):** verify runs on the fixed-order scalar path, so no-match steps are plain single-row decode. The ≥ 0.98× no-match gate holds, and speculation on or off gives identical bits in default mode too.
+    - **Measured:** both paths, scalar and the matrix-unit kernel, by hit rate on the target workloads; scalar is the starting assumption.
+    - **Cost:** hits cost more than they would on matrix units (the maintainer: the scalar ceiling is about 2.2× at 8 rows), but they never cost the misses.
+- **Out:** model drafters (Phase 9); tree speculation.
+- **Exit gate:**
+  - **Bits:** greedy and sampled output are byte-identical to plain decode on the 4K/32K fixtures and a 1,000-prompt corpus.
+  - **Verify cost:** ≤ 1.1× a decode step for k ≤ 4 at 4K and 32K, with the cost curve up to k = 15 published.
+  - **Prefill and drafting:** prefill unchanged (±1%, using the 32K protocol), and drafting reads no weights.
+  - **Speedup:** ≥ 1.6× on the input-grounded corpus and ≥ 0.98× on the no-match corpus.
+- **Risks:**
+  - **Verify cost grows with k:** past about 5–9 rows a SKINNY pass becomes compute-bound, so long drafts cost more than one step. The adaptive width uses the measured curve.
+  - **Multi-row attention (recorded 2026-12-10):** at 32K, 8-row C2.4 attention takes 4.1× one row, and llama.cpp's structure does too. The ≤ 1.1× verify-cost gate needs either a new shared-read multi-row kernel or adaptive drafting that turns off at long context.
+  - **Corpus dependence:** speedup depends heavily on the corpus, so pinning it before measuring keeps the gate honest.
+- **Size (relative):** M.
+
+### Phase 5: General llama
+
+- **Goal:** Any llama-architecture GGUF with a BPE tokenizer, in Q4_K, Q5_K, Q6_K, Q8_0 or BF16, runs on any Apple Silicon. Any other file is refused with the missing features named.
+- **Depends on:**
+  - 1 (pinned oracle for `qualify`);
+  - 2a (shape-parametric attention) and 2b;
+  - 3 (shape-parametric kernels).
+- **In** (the addendum's generalization design):
+  - **Model spec** built from GGUF metadata, tensor presence and a per-architecture table: rope layout, activation, embedding scale, softcapping, parallel or serial residuals.
+  - **Strict binder:** every key and tensor is either used or explicitly ignored; otherwise the file is refused with the features named.
+  - **Graph assembled from block operations,** replacing the hand-wired 8B `MetalGraph`.
+  - **Formats** plugged into shared Slang GEMV/GEMM skeletons that fix the summation order. Q8_0, Q5_K and BF16 are new.
+  - **Tokenizer** from `tokenizer.ggml.model` and `tokenizer.ggml.pre` (BPE pre-tokenizer variants), plus a Jinja chat-template engine.
+  - **`qualify <gguf>`:** runs the llama.cpp oracle and the KL/top-5 gates, then writes a record with the model's state: qualified, structurally supported or refused.
+  - **Device gate (decision 6):** any Apple Silicon; tuned profiles optional.
+    - **Minimum OS:** the engine refuses to start below macOS 15, with a typed error naming the required and found versions. There is no degraded mode.
+    - **`qualify` records** include the macOS version and build.
+  - **Tied embeddings,** and streaming repack for 70B.
+  - **A small shared module** holds the spec, binder and tables, used by both NNJava and the engine. It lives in DynamisMLKernels (follow-up answer 2).
+  - **Qualification set:**
+    - Llama 3.2 1B and 3B;
+    - Llama 3.1 8B in Q4_K_M, Q5_K_M, Q6_K and Q8_0;
+    - Llama 3.1 70B in Q4_K_M;
+    - SmolLM2-135M (NNJava's pinned model), plus BF16 at 1B.
+- **Out:**
+  - llama-architecture files with SentencePiece tokenizers (Llama 2, Mistral): structurally supported, refused for the tokenizer until Phase 6;
+  - other families, MoE and vision.
+- **Exit gate:**
+  - **Qualification:** every model in the set has a `qualify` record covering:
+    - the llama.cpp gates at 4K and 32K (or the model's maximum context);
+    - tokenizer parity;
+    - chat-template parity with the pinned llama.cpp renderer.
+  - **Bits:** the assembled 8B Q4_K_M graph is byte-identical to the Phase 3 capture.
+  - **Refusals:** a negative set (unknown keys, extra tensors, unsupported quantization or architecture) is refused with the features named, and nothing is silently ignored.
+  - **Speed:**
+    - decode ≥ 80% of floor at 4K for each qualified model (70B: ≥ ≈9.8 tok/s);
+    - 70B loads cold in ≤ 60 s.
+  - **Device gate:** with the device-name check removed, the portable profile passes every gate on this M4 Max.
+  - **Minimum OS:** opening a model below macOS 15 fails with a typed error. A test covers this by simulating the OS version check, since only this macOS 27 machine is available. The `qualify` record states the OS version and build.
+  - **Shared binder:** NNJava's GGUF Llama path loads through it, and NNJava's suites pass.
+- **Risks:**
+  - **One test machine:** only this Mac is available, so "any Apple Silicon" is proven by forcing the portable profile here (question 3).
+  - **Jinja coverage:** real chat templates use loops, namespaces and filters. A subset engine needs a corpus of real templates as tests.
+  - **Byte identity on the 8B:** the assembled graph must reproduce today's fused-kernel selection exactly.
+  - **Java heap:** 70B repack memory.
+- **Size (relative):** L.
+
+### Phase 6: Families, Qwen3 dense and Gemma 3
+
+- **Carried from W3 (2026-12-10):** measure C2.5 prefill at head dimension 256 (Gemma 3). Every W3 cell was head dimension 128; D 256 is conformance-tested but its speed is unmeasured.
+
+- **Goal:** Two more dense families through Phase 5's machinery, mostly as table entries and block operations (decision 4).
+- **Depends on:** 5.
+- **In:**
+  - **Qwen3 dense:**
+    - QK-norm and the NEOX rope layout;
+    - H·HD ≠ D;
+    - the Qwen2 BPE pre-tokenizer;
+    - tied embeddings at the small sizes;
+    - the ChatML template.
+  - **Gemma 3 (text):**
+    - the SentencePiece tokenizer;
+    - GeGLU, embedding scale √D, norms before and after each block, and QK-norm;
+    - interleaved sliding-window layers through Phase 2a's key window, with separate local and global rope bases;
+    - a 262K-vocabulary head.
+  - **Mistral 7B** (llama architecture, SentencePiece) qualifies as a by-product once the tokenizer lands.
+  - **Qualification set:** Qwen3 0.6B, 4B, 8B and 14B; Gemma 3 1B, 4B and 12B (text weights).
+- **Out:** vision towers; Qwen3 MoE (Phase 10); bounding sliding-window KV to the window, unless memory measurements call for it.
+- **Exit gate:**
+  - `qualify` records pass for the set at 4K and 32K;
+  - tokenizer parity, including SentencePiece byte fallback;
+  - every earlier capture unchanged;
+  - decode ≥ 80% of floor.
+- **Risks:**
+  - **Gemma's conventions** for attention scale and norm weights are easy to get subtly wrong. The oracle gates catch it, but debugging costs time.
+  - **Gemma's 262K-vocab head** is about twice the head bytes, which raises Phase 8's mask cost.
+- **Size (relative):** M–L.
+
+### Phase 7: Batched decode across sessions
+- **Recorded (2026-12-11): GEMM selection above 16 tokens per pass.** Above 16 tokens, the GEMM path is chosen by the whole packed pass's row count (SKINNY up to 16; TILED, or FP16 reconstruction in the default tier, above), so packed prompts aren't batch-invariant today: the engine's packed prompt ingestion is qualified by tolerance. Batching beyond 16 tokens per pass needs GEMM selection independent of the co-packed rows.
+
+- **Recorded (2026-12-12): background pool allocation for KV growth.** 2b's growth pause comes mostly from the new pools' page zero-fill (~38 GB/s; first measurement 217 ms for 32K→64K, 845 ms for 128K→256K), not from the copy. 2b keeps the synchronous growth. Phase 7 allocates the next pools in the background once a cache passes ~75% full, so only the copy blocks a step (the maintainer).
+- **Goal:** Higher aggregate throughput for concurrent agents (decision 1) without changing any session's bits.
+- **Depends on:**
+  - 2b (width, KV growth, device sampler);
+  - 4 (verify rows share the width);
+  - 5 (works for every qualified model).
+- **In:**
+  - **Scheduler:** runs on the owner thread, with asynchronous submission so host and GPU overlap.
+  - **Cross-session rows:** up to 16 per pass (sessions × verify rows ≤ 16), with per-session page tables and mixed depths in one attention dispatch.
+  - **Wider loads:** split into 16-row passes, or use the TILED variant if Phase 2a's design chose it.
+  - **Draft width in a shared budget:**
+    - **The constraint:** speculation and batching share the 16-row width. With k = 4 drafts (5 rows each), only 3 sessions fit in one pass.
+    - **Why it matters:** once several streams run, extra rows stop being free. MLX's batch 4 gives 2.34× single, not 4×.
+    - **Policy:** the scheduler shrinks the draft width as active sessions rise, and turns drafting off at a session count set by measurement.
+  - **Prefix index (optional):**
+    - **What it reuses:** only full 512-row prefill chunks computed with the same history, aligned from position 0. Never pages written by decode, and never partial chunks.
+    - **Why so narrow:** under Phase 2a's prefill contract, KV written by decode or by a partial chunk has different bits from a fresh prefill, so wider reuse would make output depend on what happens to be cached.
+    - **Priority:** in-process agents keep their sessions and don't re-send transcripts, so the index mainly serves unrelated sessions that share long prompts.
+  - **Admission:** checked against the KV ceiling.
+  - **Step-time cost model (TileKV, arXiv 2612.12029; 2026-12-09):**
+    - **Model:** step time = a decode term a + b·C (C the cached-context tokens read), a row term, and an attention term. It counts cached-context reads, which dominate long-context steps.
+    - **Fitting:** the coefficients are fitted from measured steps on each device and published with the scheduler.
+    - **Admission:** appends (prefill-form rows over a long prefix) are admitted only while every decoding session stays within its latency target.
+  - **Per session:** streaming and cancellation.
+  - **Chunked prefill (2026-12-11):** the scheduler interleaves prompt chunks with decode, so a long prompt doesn't stall the sessions already decoding.
+  - **Vector path against matrix units (2026-12-09; restated by D9, 2026-12-11):**
+    - **Measure** multi-row throughput on the vector (SKINNY) path for m = 1 to 16.
+    - **The batching configuration runs the matrix-unit kernel** for every pass of 1–16 rows, single rows included (D9). It is inside default mode, deterministic and batch-invariant within the configuration; fast exact batching stays on the vector path.
+    - **Known cost:** a batching server with one active request runs it at the matrix-unit kernel's single-row speed (MLX's is 1.39–1.61× its single-row kernel on the GEMVs). Choosing the batching configuration is a deployment decision.
+- **Out:** multi-process serving; network APIs.
+- **Exit gate:**
+  - **Bits:** every session's tokens are byte-identical to its solo run in the same configuration, with and without prompt lookup.
+  - **Throughput:** aggregate 4K decode ≥ 2.0× single at 4 sessions and ≥ 3.0× at 8. MLX reaches 2.3× at 4.
+  - **Lookup never costs throughput:** aggregate throughput with prompt lookup on is never below lookup off, at 1, 2, 4 and 8 sessions.
+  - **Prefix index (if built):**
+    - a cache hit and a cache miss give byte-identical output;
+    - time to first token on a pinned multi-turn transcript is measured and published.
+  - **Latency:** p95 inter-token latency ≤ 1.5× solo at 4 sessions.
+  - **Cost model:** predicted against measured step time is published, including steps with an append admitted. With appends arriving, decoding sessions stay within their latency target.
+  - **Vector path:** multi-row throughput for m = 1 to 16 is published. Any opt-in matrix-unit mode is off by default, and the default mode's bits are unchanged.
+  - **Coverage:** works for every qualified model.
+- **Risks:**
+  - **Mixed depths:** attention over mixed depths must keep each row's partition order. The Phase 2a kernel is designed for this.
+  - **Width cap:** the 16-row width caps one pass at 16 streams.
+- **Size (relative):** M.
+
+### Phase 8: Structured output
+
+- **Goal:** Grammar-constrained decoding on Phase 2b's device masks.
+- **Depends on:**
+  - 2b (masks);
+  - 4 and 7 (masks per verify row and per session).
+- **In:**
+  - **Grammars:** JSON Schema and GBNF compiled to token masks for each tokenizer family.
+  - **Per-token update:** the mask updates incrementally after each token.
+  - **Verify rows:** each row gets its own mask, with the grammar state advanced along the draft.
+  - **Stops:** string stop sequences.
+- **Exit gate:**
+  - **Validity:** 100% schema-valid output on a pinned JSON Schema suite, for each tokenizer family.
+  - **Mask cost:** ≤ 0.3 ms per token at 128K vocabulary and ≤ 0.5 ms at 262K.
+  - **No side effects:** unconstrained decode is byte-identical and unchanged in speed.
+  - **Composition:** works with prompt lookup and batching, byte-identical to solo runs in the same configuration.
+- **Risks:**
+  - **Token boundaries:** tokens and grammar must line up at token boundaries across three tokenizer families.
+  - **Large vocabularies:** at 262K, mask computation on the host could dominate.
+- **Size (relative):** M.
+
+### Phase 9: Speculative II, Llama 3.2 1B drafter
+
+- **Goal:** Speculation for open-ended chat, where prompt lookup finds little.
+- **Depends on:**
+  - 4 (verify path);
+  - 5 (1B qualified);
+  - 7 (the scheduler handles two models on one device).
+- **In:**
+  - **Residency:** two resident models on one device, sharing the KV ceiling.
+  - **Drafter KV:** kept in step with the target, and rolled back on rejection.
+  - **Draft width:** set from measured acceptance.
+  - **Coupled drafting:**
+    - **Mechanism:** the drafter samples with the same Gumbel noise, keyed on (seed, absolute position, token id), that the target's sampler uses.
+    - **Bits:** every emitted token is still the target's draw, so output is byte-identical to decoding without drafts in the same configuration (the matrix-unit kernel, D9); in fast exact mode, to plain decode.
+    - **Acceptance:** close to a sampled draft under rejection sampling when the two distributions are close. A greedy draft accepts only with the target's probability for its top token.
+  - **Targets:** 8B and 70B.
+  - **MTP heads (2026-12-11):** where a model ships multi-token-prediction heads, they are a drafter option alongside the 1B model.
+- **Out:** tree speculation; training a drafter.
+- **Exit gate:**
+  - **Greedy:** output byte-identical to decoding without drafts in the same configuration (the matrix-unit kernel); in fast exact mode, byte-identical to plain decode.
+  - **Sampled:** output byte-identical with coupled drafting. There is no rejection-sampling mode.
+  - **Acceptance:** published at temperatures 0, 0.7 and 1.0, against the same drafter drafting greedily.
+  - **Speedup:** ≥ 1.3× on 8B general chat (greedy), with the 70B speedup measured and published.
+  - **Drafting cost:** only the drafter's own weight and KV reads.
+- **Risks:**
+  - **Acceptance rate:** a Q4 1B drafter may accept too few tokens on chat.
+  - **Sampled decoding:** coupling recovers most, not all, of a sampled draft's acceptance. The bound applies only when the two distributions are close.
+- **Size (relative):** M.
+
+### Phase 10: MoE, Qwen3-30B-A3B then Mixtral
+
+- **Goal:** Two MoE models that fit in memory (decision 4): Qwen3-30B-A3B (about 19 GB at Q4_K_M), then Mixtral 8×7B (about 26 GB).
+- **Depends on:**
+  - 6 (Qwen3 blocks, and SentencePiece for Mixtral);
+  - 7 (expert rows within the width).
+- **In:**
+  - a router and top-k gating kernel with deterministic tie-breaking;
+  - the existing grouped GEMM per expert;
+  - expert-major weight layout;
+  - at most 16 decode rows per expert per pass.
+- **Out:** an SSD tier, unless measurement shows weights larger than memory. Neither target needs one.
+- **Exit gate:**
+  - `qualify` records pass for both models;
+  - routing and outputs are bit-identical solo and batched;
+  - decode within 10% of the pinned llama.cpp on the same files, with the floor fraction over active-parameter bytes published.
+- **Risks:**
+  - **Launch-bound experts:** Qwen3-30B-A3B's experts are small GEMVs, so the floor fraction may be low.
+  - **Imbalance:** expert loads can be uneven within a batch.
+- **Size (relative):** L.
+
+### Phase 11: gpt-oss (added 2026-12-11)
+
+- **Goal:** gpt-oss, as part of broad GGUF family support.
+- **Depends on:** 10 (it reuses the MoE work: router, grouped expert GEMMs, expert-major layout).
+- **In:**
+  - alternating banded (sliding-window) and dense attention layers;
+  - attention sinks. MLX's steel attention kernel has them; C2.5 compiled them out, so they come back under C2.5's rules;
+  - MXFP4 weights, a format from the quant-type coverage track;
+  - YaRN RoPE scaling.
+- **Exit gate (2026-12-11; Phase 10's shape, updated):**
+  - `qualify` records pass;
+  - output is bit-identical solo and batched within a configuration (D9);
+  - decode is measured as a percentage of our own memory floor, compared with llama.cpp on the same file and with MLX wherever MLX supports the model. This is the parity bar set 2026-12-11.
+- **Size (relative):** L.
+
+### Phase 12: Hybrid linear attention, Qwen3.5 and Qwen3-Next (added 2026-12-11)
+
+- **Goal:** the hybrid linear-attention families.
+- **Depends on (2026-12-11):** 6 for the dense hybrids such as Qwen3.5-9B, so the phase can start after 6. Its MoE hybrids, such as Qwen3-Next, also wait for 10.
+- **In:**
+  - Gated DeltaNet kernels;
+  - **a new contract item** fixing the order of the chunked state update, so the recurrent state's bits don't depend on how a prompt is chunked or batched;
+  - gated attention.
+- **Exit gate (2026-12-11):** Phase 11's gate. It first needs this phase's fixed-order rule for the recurrent state update (the contract item above); without it, "bit-identical solo and batched" means nothing for the recurrent state.
+- **Size (relative):** L.
+
+### Long context: quantized KV cache, opt-in (added 2026-12-11; after Phase 7)
+
+- **What:** a quantized KV cache, for example K8/V4, opt-in and off by default.
+- **Contract and gates:** its own contract item, and its own accuracy gates and records, separate from FP16 KV.
+- **Why:** at 32K context, the floor rises from about 56 to about 77 tok/s on Llama 3.1 8B (the KV read per generated token falls from about 4.3 GB to about 1.6 GB, plus scales).
+- **Supersedes** the deferred INT8 KV item (one scale per token and KV head, stored quantized and dequantized to FP16 on read on M4). That design is the starting point.
+- **Finer groups (2026-12-11):** the accuracy gates also compare scales per group of 32 dimensions, which Magnitude uses and which 4-bit values may need.
+- **Size (relative):** M.
+
+### Track: quant-type coverage (cross-cutting; added 2026-12-11)
+
+- **Formats:** Q5_K, Q8_0, IQ4_XS, MXFP4 and others, ordered by how common they are on Hugging Face.
+- **Each format needs:**
+  - kernels;
+  - a CPU twin;
+  - conformance tests;
+  - an accuracy gate.
+- **Scheduling:** each phase decides which formats it must support (see "Rules for every phase"). MXFP4 is due with Phase 11.
+
+### Deferred: MLA and dynamic sparse attention (2026-12-11)
+
+- **MLA (DeepSeek):** the models that use it are mostly too large for 128 GB.
+- **Dynamic sparse attention:** model-specific, or it changes outputs relative to dense attention. That includes the Quest-style page selection recorded earlier as a later opt-in study.
+- **Constraints, if either returns:** neither may change the default mode's bits.
+
+### Deferred: CUDA / DGX Spark (prerequisites only)
+
+Prerequisites, all useful on Apple too:
+- keep kernels in Slang, with fixed-order semantics stated independently of the backend;
+- a DynamisGPU CUDA provider interface;
+- fingerprint-keyed device profiles (exist);
+- cross-backend conformance through CPU references (exists);
+- a direct backend-to-backend identity test (thin today).
+
+Nothing else until there is access to the hardware.
