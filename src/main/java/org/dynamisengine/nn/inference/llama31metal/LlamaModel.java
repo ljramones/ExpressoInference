@@ -599,6 +599,15 @@ public final class LlamaModel implements AutoCloseable {
          * The checkpoint end-of-text, end-of-message, and end-of-turn tokens always stop, and applications may supply additional stop token IDs.
          */
         public int[] generate(int[] prompt, int maxNewTokens, double temperature, long seed, int... extraStops) {
+            return generate(prompt, maxNewTokens, temperature, seed, null, extraStops);
+        }
+
+        /**
+         * As {@link #generate(int[], int, double, long, int...)}, with a device logit bias and mask applied at every draw
+         * (Phase 2b, contract v2 C2.7; see {@link LogitBias}). Null draws from the logits unchanged. A step whose logits
+         * are not finite throws: the bias's bits equal C2.7's order only for finite logits.
+         */
+        public int[] generate(int[] prompt, int maxNewTokens, double temperature, long seed, LogitBias bias, int... extraStops) {
             synchronized (LlamaModel.this) {
                 usable();
                 if (maxNewTokens<0 || maxNewTokens>(long)capacity-sequence.tokens()-prompt.length)
@@ -617,7 +626,7 @@ public final class LlamaModel implements AutoCloseable {
                 int count=0;
                 try {
                     if (maxNewTokens == 0) { appendTo(sequence, ids, new int[0], MetalGraph.BATCH); return tokens; }
-                    int token=draw(ids, settings);
+                    int token=draw(ids, settings, bias);
                     while (true) {
                         selected[count]=System.nanoTime();
                         tokens[count++]=token;
@@ -626,7 +635,7 @@ public final class LlamaModel implements AutoCloseable {
                             appendTo(sequence, new int[]{token}, new int[0], MetalGraph.BATCH);   // into KV, no head
                             return Arrays.copyOf(tokens,count);
                         }
-                        token=draw(new int[]{token}, settings);
+                        token=draw(new int[]{token}, settings, bias);
                     }
                 } catch (RuntimeException | Error failure) {
                     // As append: a failed command can leave the GPU or reserved KV pages partially advanced.
@@ -645,10 +654,10 @@ public final class LlamaModel implements AutoCloseable {
         }
 
         /** Appends ids (prefill form) and draws the next token on the device from the last one's logits. */
-        private int draw(int[] ids, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings) {
+        private int draw(int[] ids, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings, LogitBias bias) {
             int last=(ids.length-1)/MetalGraph.BATCH*MetalGraph.BATCH;
             if (last>0) appendTo(sequence, Arrays.copyOf(ids,last), new int[0], MetalGraph.BATCH);
-            return graph.appendAndDraw(sequence, ids, last, ids.length-last, settings, precision.reconstructs());
+            return graph.appendAndDraw(sequence, ids, last, ids.length-last, settings, precision.reconstructs(), bias);
         }
 
         @Override public void close() {
