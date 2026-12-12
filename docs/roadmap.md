@@ -179,6 +179,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **Shape parameters for every planned family:** head dim 64, 128 or 256; any GQA group; a key window [start, end) for sliding-window layers. 8B specializations are allowed only if byte-equal to the generic kernel.
     - **Order depends only on key count and position,** so decode, verify and batched rows produce the same bits.
     - **Segment indirection from the start:** pages are addressed through a page → (segment, page) table, so Phase 2b's segments don't edit the kernel.
+      - **Not built (found 2026-12-12):** C2.4 and C2.5 index a flat page table into one KV buffer per layer. Amendment C was restated so that 2b needs no segments (Phase 2b).
     - **Expected gain:** about 1.2 ms per step at 4K and 1.45 ms at 32K (appendix).
   - **Prefill attention:**
     - **Why now:** amendment A allows order changes only inside a versioned window. Doing it in v2 avoids opening a v3 just for prefill.
@@ -200,7 +201,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **Modes:** argmax, temperature, top-k and top-p on the device. Logits readback becomes optional.
   - **Re-qualification:** every llama.cpp gate at 4K and 32K, then freeze the new capture.
 - **Out:**
-  - Phase 2b's order-preserving pieces: the multi-row head, KV segments, masks, fork seeds, zero allocation;
+  - Phase 2b's order-preserving pieces: the multi-row head, KV growth, masks, fork seeds, zero allocation;
   - prefill GEMM work;
   - speculative logic, the batch scheduler and grammar;
   - Phase 3's speedups.
@@ -214,7 +215,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Attention:**
     - a query row gets the same bits alone, in a verify pass and in a batch;
     - the partition count is a function of key count alone: the same under the M4 Max and portable profiles, and pinned by tests on both sides of each step;
-    - pages are reached through the segment table.
+    - pages are reached through the segment table (superseded 2026-12-12: the table is flat, one buffer per layer, and amendment C no longer needs segments).
   - **Prefill:**
     - 32K prompt processing ≥ 450 tok/s, giving a time to first token ≤ 73 s (PR #5: 381.6 tok/s, 85.9 s). Accepted 2026-12-09 as derived. It means "match MLX's prefill attention, GEMM unchanged": a linear-plus-quadratic fit puts MLX's attention at about 28 s at 32K, ours at about 1.5× that, and our linear (GEMM) part at about 42–44 s.
     - 4K prompt processing no slower than PR #5 (687 tok/s).
@@ -240,34 +241,43 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 - **Goal:**
   - add the serving pieces later phases need, each gated on byte identity with 2a's capture;
   - reach the long-context timing stability that Phase 1 did not.
-- **Depends on:** 2a (capture, attention kernel with segment indirection, GEMV order, sampler).
+- **Depends on:** 2a (capture, attention kernels, GEMV order, sampler).
 - **Before 2b starts (2026-12-11):** confirm that C2.5 reads KV through the segment table.
+  - **Checked 2026-12-12:** it doesn't. C2.4 and C2.5 read `(table[j / pageSize] · kvHeads + kvHead) · pageSize + j % pageSize` from one buffer per layer, with no segment field. Amendment C is restated below to need no kernel change.
 - **In:**
-  - **Placement probe, before the segment design:**
+  - **Placement probe, before the KV design:**
     - **Method:** in one process, allocate and free the 32K KV pool N times and time attention decode after each allocation.
     - **Question:** do timings split into slow and fast groups within one process?
-    - **What follows:** the segment design (early reservation, pre-touching) uses the answer.
+    - **What follows:** the KV design (early reservation, pre-touching) uses the answer.
     - **First run (2026-12-09):**
       - **KV re-allocation alone:** re-allocating the 32K KV pool 12 times on one device gave attention-only steps of 11.20–11.26 ms (0.5% spread). Where the KV pool sits in memory doesn't change attention's own speed.
       - **Full reloads:** 8 full engine reloads inside one JVM gave 24.44–24.98 GPU ms per token (37.8–38.9 tok/s, 2.9% spread). The core spread follows each reload, not the process.
       - **The rare slow state didn't appear** in any of the 20 runs; the campaign saw it in 4 of 22. The one profiled pair puts it in how dispatches overlap, which an attention-only probe can't see. Its cause stays open.
-      - **For the segment design:** pre-touching and early reservation aren't supported by this evidence yet.
+      - **For the KV design:** pre-touching and early reservation aren't supported by this evidence yet.
   - **Multi-row vocab head:** up to 16 rows read the head once, reproducing 2a's per-row bits. It is fixed-order scalar, serving decode and Phase 4. Whether batching and the drafter need a matrix-unit head is decided with that configuration in Phase 7.
-  - **KV segments (amendment C):**
-    - **Reservation:** on demand, up to a configurable ceiling, with no buffer above the 86.6 GB maximum. Page-table entries name (segment, page).
-    - **Sizes, decided by a residency probe:**
-      - **If Metal keeps whole buffers resident:** double up to 16 GB, then grow in 16 GB steps (1, 2, 4, 8, 16, 16, …). That is 111 GB in 10 bindings, with at most 16 GB unused.
-      - **Otherwise:** plain doubling (1 to 64 GB, the last clamped to the ceiling).
-    - **Bindings:** either scheme fits Metal's 31 bindings per stage without argument buffers.
+  - **KV growth (amendment C, restated 2026-12-12):** no segments and no kernel change. Each layer keeps one pool buffer, and C2.4 and C2.5 keep reading a flat page table.
+    - **Why not segments:** (segment, page) entries would need an addressing change in both attention kernels, and DynamisGPU's Metal backend has no argument buffers. One buffer per layer also fits: a 100 GB ceiling split over Llama 3.1 8B's 32 layers is about 3 GB per layer, far below the 86.6 GB buffer maximum.
+    - **Up front:** when a request's maximum length is known at the start (the usual case), the engine reserves that capacity then.
+    - **Growth:** a sequence that outruns its reservation grows the pools geometrically, by reallocating and copying (bit-exact).
+      - **One layer at a time,** so the extra memory at any moment is one layer's pool (about 0.5 GB at 128K for Llama 3.1 8B), not a second copy of the cache.
+      - **Up to a configurable ceiling;** past it, a typed refusal.
+    - **Recorded steps:** growth moves the pool buffers, so it invalidates every recorded step that binds the old ones: NNJava's throughput-tier replay now, the engine's replay in Phase 3.
+    - **Forks:** a fork's flat table is the shared prefix's full pages plus its own, in the same per-layer buffer. A partly filled last page is copied, bit-exact, on its first write. `PagedKvCache` already works this way.
+    - **Where the code goes:** `PagedKvCache` is in DynamisMLKernels, with a page count fixed at creation, so growth is a DynamisMLKernels change.
   - **Device logit masks and bias,** with −∞ allowed; Phase 8 builds on them. Their order is fixed in C2.7 (2026-12-11): mask and bias apply to the raw logits before scaling by 1/T.
   - **Seeds on fork (restated 2026-12-11):** a default seed per session; `fork` derives a child's default as hash(parent seed, fork number). An explicit seed passed to `generate` overrides it.
   - **No scratch allocation** per dispatch in steady-state decode, including the device sampler: it allocates about 7 scratch buffers per `encode` today, which W5's `generate()` calls every token. Its scratch is cached.
+    - **Sampler settings (decided 2026-12-12):** no host-written buffer shared between encodes.
+      - **Rows that share settings:** the settings and each row's position go in the dispatch's parameter block: 36 B existing, 24 B of settings, 16 positions of 4 B, 124 B in all, within the 128 B every backend allows. An assert keeps a dispatch at 16 rows or fewer.
+      - **Rows with different settings:** a ring of host-written buffers, one per encode in flight, each reused only after its encode completes. Phase 7's batching makes this the main path, so it is built and gated as a full path, not a fallback.
+      - **Gate, for each path separately:** sampled tokens and logits bit-identical before and after, with several encodes in flight.
+      - **Where the code goes:** the sampler is in DynamisMLKernels, and the parameter block changes its shaders.
   - **Diagnostic: reload spread before and after removing scratch allocation.** The leading suspect for the 32K variation is attention's per-step scratch allocations: at least 2 per layer per step, growing with the split count at long context, and allocator state differs on every reload. Record the 32K reload spread before and after this item lands. If the spread collapses, the cause is found.
   - **Diagnostic: the transition effect (Phase 2a W1, 2026-12-09).**
     - **The finding:** the first 32K run after a block of 4K runs ran every kernel about 50% slow (+47–58% on RoPE, attention and RMS norm alike) in **3 of 3** blocks, across two W1 campaigns. Later 32K runs in the same block were normal. So this is systematic, not random.
     - **Fits Phase 1's slow 32K processes:** the earlier ABBA test didn't attribute them to the previous workload, but it didn't test this transition.
     - **Candidate:** the first large allocation after a smaller run, for example the 32K KV pool and scratch after 4K-sized processes.
-    - **The KV segment work tests it:** alternate 4K and 32K processes, record the first 32K run's per-kernel times, and compare with and without pre-reserved segments and scratch.
+    - **The KV growth work tests it:** alternate 4K and 32K processes, record the first 32K run's per-kernel times, and compare with and without up-front reservation and cached scratch.
     - **Until it's explained:** benchmark campaigns run one discarded 32K primer before each 32K block.
   - **Diagnostic: the 32K two-state flip (Phase 2a W5, 2026-12-12).**
     - **The finding:** at 32K, generation flipped from run to run between about 40 and 42.4 tok/s, in both arms of a paired check and over two runs. The flip is machine-wide, not tied to the code under test. The per-experiment canary rejected 24 runs but didn't track the state reliably.
@@ -277,10 +287,13 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 - **Exit gate:**
   - **Bits:** byte-identical to 2a's capture at 4K and 32K, for 1–16 rows, including the multi-row head, in default and fast exact mode alike.
   - **KV:**
-    - an idle engine reserves at most one segment;
+    - an idle engine reserves no more than its initial pools;
     - under a 100 GB ceiling, 150 sessions at 4K and 20 at 32K allocate;
     - past the ceiling the engine returns a typed refusal;
-    - decode with KV spread across segments is byte-identical and within ±1% of the single-segment speed, using the 32K protocol.
+    - logits are bit-identical across a growth event, in default and fast exact mode;
+    - replay across a growth event: the recorded steps that bind the old pools are invalidated, and the output equals a run without growth;
+    - the growth pause is measured and reported at 32K and 128K;
+    - a forked sequence's logits equal the same tokens prefilled unforked, bit-identical, in both modes, at C2.4 and C2.5 lengths.
   - **Long-context stability (moved from Phase 1, restated 2026-12-09):**
     - measured through `generate()`, Phase 3's figure of record: the median of N cooled 32K processes reproduces across two independent sets of N, with N and the tolerance sized for about a 5% false-failure rate at the spread measured then (today's spread: about 12 processes at 1%, or 5 at 1.6%);
     - decode at every depth from 1K to 32K lies within 2% of a smooth fit;
@@ -289,7 +302,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Allocation:** a counter test shows zero allocations per decode step.
 - **Risks:**
   - **The variation may outlive scratch allocation.** If the spread stays after allocation-free decode, the medians-across-sets criterion still holds as a measurement standard, but the cause stays open.
-  - **Segment count:** without argument buffers, the binding limit caps how many segments a kernel can reach.
+  - **Growth pauses:** each growth copies the pools layer by layer. Geometric growth and up-front reservation keep growth rare, and the gate reports the pause.
 - **Size (relative):** M.
 
 ### Phase 3: Decode efficiency to parity (order-preserving only)
@@ -446,7 +459,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 
 - **Goal:** Higher aggregate throughput for concurrent agents (decision 1) without changing any session's bits.
 - **Depends on:**
-  - 2b (width, KV segments, device sampler);
+  - 2b (width, KV growth, device sampler);
   - 4 (verify rows share the width);
   - 5 (works for every qualified model).
 - **In:**
