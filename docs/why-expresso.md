@@ -144,7 +144,7 @@ Measured on the same machine and model (llama.cpp reads the same GGUF file; MLX 
 - **llama.cpp and MLX:** the December 9 baseline. llama.cpp b12977 (commit `1579b025`) was built from source; MLX 0.32.5 with mlx-lm 0.32.2 ran `mlx-community/Meta-Llama-3.1-8B-Instruct-4bit`.
 - **ExpressoInference:** December 10, with the new attention kernels, switched on at the time by `-Dexpresso.attention=c24` (generation) and `-Dexpresso.prefill=c25` (prompts). They are the default from 0.2.0.
 - **Prompt figures:** they use FP16 weight reconstruction for prompt processing. It is the default from 0.2.0 (`PrefillPrecision.FP16_RECONSTRUCTION`, on `main` now); 0.1.x needs the opt-in `PrefillPrecision.ALLOW_FP16_AT_512`. Fast exact mode prefills with the packed path and fixed-order attention instead: 2.7× slower at 4K and 3.4× at 32K (December 11).
-- **Generation:** unlike llama-bench and MLX, ExpressoInference returns a full row of 128,256 scores to the host after every token.
+- **Generation:** the figures above (December 10) were timed with a full row of 128,256 scores returned to the host after every token. From 0.2.0, `generate()` picks each token on the GPU and reads back only the token, as llama-bench and MLX do. The scores come back only when the caller asks for them (`session.decode()`); reading them back costs under 1% (December 12).
 
 ExpressoInference already processes long prompts faster than llama.cpp, and trails on generation. A breakdown of the generation step shows where the remaining time goes: small matrix products that don't yet stream memory at full speed, around 1.5 ms per token of tiny GPU launches that can be merged, and some attention overhead. Closing those is the current work.
 
