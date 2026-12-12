@@ -155,4 +155,68 @@ class W5HardwareTest {
             }
         }
     }
+
+    /**
+     * Phase 2a exit gate, batch invariance: packed batches of 1-16 rows across sessions give every session the logits
+     * of its solo computation, at 4K-class depth (a 4,000-token shared prefix), in both numeric modes.
+     */
+    @Test void packedBatchesOfUpToSixteenRowsEqualSoloRuns() throws Exception {
+        var file = Path.of(System.getProperty("nnjava.test.gguf"));
+        int[] prefix = prompt(4000, 17);
+        for (var mode : LlamaModel.NumericMode.values()) {
+            var precision = mode == LlamaModel.NumericMode.FAST_EXACT ? LlamaModel.PrefillPrecision.PACKED : LlamaModel.PrefillPrecision.FP16_RECONSTRUCTION;
+            try (var model = LlamaModel.open(file, 8192, mode); var base = model.session()) {   // spare pages for the forks' copy-on-write
+                base.append(prefix);
+                for (int[] sizes : new int[][] {{1, 1}, {3, 5}, {7, 9}, {1, 15}, {4, 4, 4, 4}}) {
+                    var solo = new float[sizes.length][];
+                    var questions = new int[sizes.length][];
+                    for (int q = 0; q < sizes.length; q++) {
+                        questions[q] = prompt(sizes[q] + 1, 300 + 10 * q + sizes[q]);
+                        questions[q] = java.util.Arrays.copyOfRange(questions[q], 1, sizes[q] + 1);
+                        try (var alone = base.fork(precision)) { solo[q] = alone.append(questions[q], sizes[q] - 1)[0]; }
+                    }
+                    var forks = new java.util.ArrayList<LlamaModel.Session>();
+                    var pending = new java.util.ArrayList<LlamaModel.PendingQuestion>();
+                    try {
+                        for (int q = 0; q < sizes.length; q++) {
+                            forks.add(base.fork(precision));
+                            pending.add(forks.get(q).question(questions[q]));
+                        }
+                        model.ingestQuestions(pending);
+                        for (int q = 0; q < sizes.length; q++)
+                            assertArrayEquals(solo[q], pending.get(q).finish(), mode + " packed " + java.util.Arrays.toString(sizes) + ", session " + q);
+                    } finally {
+                        for (var t : pending) t.close();
+                        for (var f : forks) f.close();
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Phase 2a exit gate, attention: one query row gets the same logits decoded alone, as the first row of a 3-row verify
+     * pass, and packed in a batch with another session's rows, in both numeric modes.
+     */
+    @Test void oneQueryRowIsTheSameAloneInVerifyAndInABatch() throws Exception {
+        var file = Path.of(System.getProperty("nnjava.test.gguf"));
+        int[] prefix = prompt(2000, 19);
+        int token = 4242;
+        for (var mode : LlamaModel.NumericMode.values()) {
+            var precision = mode == LlamaModel.NumericMode.FAST_EXACT ? LlamaModel.PrefillPrecision.PACKED : LlamaModel.PrefillPrecision.FP16_RECONSTRUCTION;
+            try (var model = LlamaModel.open(file, 4096, mode); var base = model.session()) {   // spare pages for the forks' copy-on-write
+                base.append(prefix);
+                float[] alone, verify, batched;
+                try (var s = base.fork(precision)) { alone = s.decode(token); }
+                try (var s = base.fork(precision)) { verify = s.append(new int[] {token, 777, 888}, 0)[0]; }
+                try (var a = base.fork(precision); var b = base.fork(precision);
+                     var qa = a.question(new int[] {token}); var qb = b.question(new int[] {11, 22, 33, 44, 55})) {
+                    model.ingestQuestions(java.util.List.of(qa, qb));
+                    batched = qa.finish();
+                }
+                assertArrayEquals(alone, verify, mode + ": alone against verify");
+                assertArrayEquals(alone, batched, mode + ": alone against a batch");
+            }
+        }
+    }
 }

@@ -427,10 +427,13 @@ public final class LlamaModel implements AutoCloseable {
     }
 
     /**
-     * One generation stream's host-side sampler over returned logits. {@link Session#generate} draws on the device
-     * since 0.2.0 (contract v2, C2.7, keyed on the drawn token's absolute position), so this stream doesn't reproduce
-     * its tokens.
+     * One generation stream's host-side sampler over returned logits.
+     *
+     * @deprecated since 0.2.0: {@link Session#generate} draws on the device (contract v2, C2.7, keyed on the drawn token's
+     *     absolute position) and no longer uses this sampler, which doesn't reproduce its tokens and uses the host's
+     *     {@code Math.exp}. DynamisMLKernels' {@code Sampler.reference} is the C2.7 twin for sampling returned logits.
      */
+    @Deprecated(since = "0.2.0")
     public static final class Sampler {
         private final double temperature;
         private final SplittableRandom rng;

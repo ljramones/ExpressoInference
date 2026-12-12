@@ -19,7 +19,7 @@ Draft, filled in as Phase 2a lands: DynamisMLKernels 0.2.0 (contract v2) and its
   - **Sampled outputs change; greedy outputs don't:** greedy is still the first largest logit.
   - **Repeatable:** the same prompt, temperature and seed give the same tokens.
   - **Non-finite logits:** they no longer throw during generation. NaN counts as −∞, as the sampler defines.
-  - **`LlamaModel.Sampler`:** it still samples host-side from returned logits, but it doesn't reproduce `generate`'s tokens.
+  - **`LlamaModel.Sampler` is deprecated:** it still samples host-side from returned logits with `Math.exp`, but `generate` no longer uses it and it doesn't reproduce `generate`'s tokens. DynamisMLKernels' `Sampler.reference` is the C2.7 twin for sampling returned logits.
   - **Logits:** `prefill`, `decode` and `append` still return full logits; they're read back only there.
 - **Contract v2 attention by default (W5):** C2.4 decode attention for passes of at most 16 rows, and C2.5 prefill attention above 48 rows.
   - `-Dexpresso.attention=f16` / `-Dexpresso.prefill=f16` select the 0.1.x AttentionF16.
