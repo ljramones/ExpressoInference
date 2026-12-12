@@ -89,4 +89,39 @@ class W5HardwareTest {
             }
         }
     }
+
+    /**
+     * Fast exact mode (C2.8): C2.4 decode and the portable prefill; greedy tokens equal the host argmax of its own logits
+     * and repeat; appends of 1-16 tokens equal decoding them one at a time, as in default mode.
+     */
+    @Test void fastExactModeDecodesWithFixedOrderKernels() throws Exception {
+        var file = Path.of(System.getProperty("nnjava.test.gguf"));
+        int[] ids = prompt(600, 11);
+        try (var model = LlamaModel.open(file, 1536, LlamaModel.NumericMode.FAST_EXACT)) {
+            assertEquals(LlamaModel.NumericMode.FAST_EXACT, model.numericMode());
+            assertEquals("decode=c24, prefill=portable", model.attentionKernels());
+            int[] generated;
+            try (var s = model.session()) { generated = s.generate(ids, 12, 0.0, 1); }
+            try (var s = model.session()) {
+                float[] logits = s.prefill(ids);
+                for (int i = 0; i < generated.length; i++) {
+                    assertEquals(argmax(logits), generated[i], "token " + i);
+                    logits = s.decode(generated[i]);
+                }
+            }
+            try (var s = model.session()) { assertArrayEquals(generated, s.generate(ids, 12, 0.0, 1)); }
+            try (var base = model.session()) {
+                base.append(ids);
+                int[] tokens = prompt(17, 3);
+                float[][] decoded = new float[16][];
+                try (var d = base.fork(LlamaModel.PrefillPrecision.PACKED)) { for (int i = 0; i < 16; i++) decoded[i] = d.decode(tokens[i]); }
+                int[] rows = new int[16];
+                for (int i = 0; i < 16; i++) rows[i] = i;
+                try (var a = base.fork(LlamaModel.PrefillPrecision.PACKED)) {
+                    float[][] appended = a.append(java.util.Arrays.copyOf(tokens, 16), rows);
+                    for (int i = 0; i < 16; i++) assertArrayEquals(decoded[i], appended[i], "fast exact append of 16, token " + i);
+                }
+            }
+        }
+    }
 }

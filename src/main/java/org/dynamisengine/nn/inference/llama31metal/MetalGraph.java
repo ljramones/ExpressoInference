@@ -73,6 +73,8 @@ final class MetalGraph implements AutoCloseable {
     private final GpuBuffer freq, finalNorm, logits, token, x0, x1, norm, q, k, v, qr, kr, heads, attnOutput, tokenOutput, mid, up, gate, positions;
     private long repackNs, uploadNs, rangeNs;
     private final boolean allowReconstruction;
+    /** Fast exact mode (contract v2 C2.8): built inside KitOptions' reproducible scope; C2.4 required, no C2.5. */
+    private final boolean fastExact;
     private int eligibleProjections;
     private boolean directPrefill;
     private boolean fusedUpGateAvailable = true;
@@ -137,9 +139,11 @@ final class MetalGraph implements AutoCloseable {
     }
 
     /** Open with an externally owned device; device closure also cleans up a partially loaded model. */
-    MetalGraph(GpuDevice device, Gguf file, int capacity, boolean allowReconstruction) {
+    MetalGraph(GpuDevice device, Gguf file, int capacity, boolean allowReconstruction, boolean fastExact) {
         this.device = device;
         this.file = file;
+        this.fastExact = fastExact;
+        if (fastExact && allowReconstruction) throw new IllegalArgumentException("fast exact mode runs the packed prefill precision (D7)");
         this.allowReconstruction = allowReconstruction;
         if (!file.text("general.architecture").equals("llama") || file.integer("llama.block_count") != layers.length
                 || file.integer("llama.embedding_length") != D || file.integer("llama.feed_forward_length") != F
@@ -154,8 +158,9 @@ final class MetalGraph implements AutoCloseable {
         headGemm = QuantizedGemm.create(device, GemmF16.Input.FP16, Precision.FP32);
         skinny = QuantizedGemm.create(device, QuantizedGemm.Algorithm.SKINNY, GemmF16.Input.FP16, Precision.FP16);
         attention = AttentionF16.create(device, Precision.FP16);
-        decodeAttention = decodeAttention(device);
-        prefillAttention = prefillAttention(device);
+        decodeAttention = decodeAttention(device, fastExact);
+        // fast exact: prefill-form passes run AttentionF16's portable flash (created in the reproducible scope), not C2.5
+        prefillAttention = fastExact ? null : prefillAttention(device);
         sampler = Sampler.create(device);
         cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(capacity, PAGE)));
         float[] factors = file.floats("rope_freqs.weight");
@@ -164,10 +169,11 @@ final class MetalGraph implements AutoCloseable {
         float[] cs = new float[capacity * HD];
         for (int i=0; i<factors.length; i++) {
             if (!(factors[i]>0 && Float.isFinite(factors[i]))) throw new IllegalArgumentException("Invalid RoPE factor");
-            double frequency = Math.pow(theta, -2.0 * i / HD) / factors[i];
+            // StrictMath: the same table on every JVM and platform (fast exact's cross-device identity starts here)
+            double frequency = StrictMath.pow(theta, -2.0 * i / HD) / factors[i];
             for (int p=0; p<capacity; p++) {
-                cs[p*HD+2*i]=(float)Math.cos(p*frequency);
-                cs[p*HD+2*i+1]=(float)Math.sin(p*frequency);
+                cs[p*HD+2*i]=(float)StrictMath.cos(p*frequency);
+                cs[p*HD+2*i+1]=(float)StrictMath.sin(p*frequency);
             }
         }
         ropeTable = Rope.Table.of(capacity, HD, cs);
@@ -192,8 +198,8 @@ final class MetalGraph implements AutoCloseable {
     }
 
     /** C2.4 decode attention unless {@value #ATTENTION_PROPERTY} is f16 (null), or the device lacks it by default. */
-    private static DecodeAttention decodeAttention(GpuDevice device) {
-        String mode = System.getProperty(ATTENTION_PROPERTY, "default");
+    private static DecodeAttention decodeAttention(GpuDevice device, boolean fastExact) {
+        String mode = fastExact ? "c24" : System.getProperty(ATTENTION_PROPERTY, "default");   // fast exact requires C2.4
         if (mode.equals("f16")) return null;
         if (!mode.equals("c24") && !mode.equals("default"))
             throw new IllegalArgumentException(ATTENTION_PROPERTY + " must be f16 or c24: " + mode);
@@ -222,7 +228,9 @@ final class MetalGraph implements AutoCloseable {
     }
 
     /** The prefill attention in use for passes of more than 48 rows (17-48 rows: AttentionF16): "c25" or "f16". */
-    String prefillMode() { return prefillAttention != null ? "c25" : "f16"; }
+    String prefillMode() { return prefillAttention != null ? "c25" : fastExact ? "portable" : "f16"; }
+
+    boolean fastExact() { return fastExact; }
 
     /** The decode attention in use for passes of at most 16 rows: "c24" or "f16". */
     String attentionMode() { return decodeAttention != null ? "c24" : "f16"; }

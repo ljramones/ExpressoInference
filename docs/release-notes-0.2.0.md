@@ -28,3 +28,9 @@ Draft, filled in as Phase 2a lands: DynamisMLKernels 0.2.0 (contract v2) and its
 - **New: `Session.append(input, AppendForm, outputOffsets…)`.**
   - `AppendForm.DECODE` computes appends of more than 16 tokens as 16-row decode passes, so every token equals decoding it alone.
   - `PREFILL`, the default, keeps prompt processing's passes of up to 512 rows.
+- **New: fast exact mode (contract v2 C2.8, W5).**
+  - **How to open it:** `LlamaModel.open(path, capacity, NumericMode.FAST_EXACT)`, or `-Dexpresso.numeric=fast-exact` as the default of the other opens.
+  - **What it guarantees:** the same bits on every device. Decode runs C2.1 SKINNY, C2.4 attention, and fixed-order norms and epilogues. Prompts run the packed precision with the fixed-order portable flash.
+  - **Cost:** decode stays within 15% of default mode (D8); prompt processing is slower, and the cost is published.
+  - **New accessors:** `numericMode()` and `attentionKernels()`.
+- **The RoPE table is computed with `StrictMath`,** so it's the same on every JVM and platform.

@@ -80,11 +80,48 @@ public final class LlamaModel implements AutoCloseable {
     private boolean closed;
     private LlamaTokenizer tokenizer;
 
-    public static LlamaModel open(Path gguf, int capacity) throws IOException {
-        return open(gguf, capacity, PrefillPrecision.FP16_RECONSTRUCTION);
+    /**
+     * The numeric mode (contract v2). {@code -Dexpresso.numeric=fast-exact} makes {@link #FAST_EXACT} the default of
+     * the opens that don't name a mode (for benchmarks and checkpoint tools).
+     */
+    public enum NumericMode {
+        /** The fastest kernels for this device; the same bits on this device, OS and driver build. The default. */
+        DEFAULT,
+        /**
+         * Fast exact (C2.8): the same bits on every device. Decode runs C2.1 SKINNY, C2.4 attention and fixed-order
+         * norms and epilogues; prompts run the packed precision with the fixed-order portable flash (D7), so prompt
+         * processing is slower. Decode stays within 15% of default mode (D8).
+         */
+        FAST_EXACT;
+
+        static NumericMode fromProperty() {
+            String value = System.getProperty("expresso.numeric", "default");
+            return switch (value) {
+                case "default" -> DEFAULT;
+                case "fast-exact" -> FAST_EXACT;
+                default -> throw new IllegalArgumentException("expresso.numeric must be default or fast-exact: " + value);
+            };
+        }
     }
 
+    public static LlamaModel open(Path gguf, int capacity) throws IOException {
+        return open(gguf, capacity, NumericMode.fromProperty());
+    }
+
+    /** Opens in {@code mode}: default mode prefills with FP16 reconstruction (D7), fast exact with the packed precision. */
+    public static LlamaModel open(Path gguf, int capacity, NumericMode mode) throws IOException {
+        Objects.requireNonNull(mode);
+        return open(gguf, capacity, mode == NumericMode.FAST_EXACT ? PrefillPrecision.PACKED : PrefillPrecision.FP16_RECONSTRUCTION, mode);
+    }
+
+    /** Opens with {@code precision}; under {@code -Dexpresso.numeric=fast-exact}, fast exact with the packed precision. */
     public static LlamaModel open(Path gguf, int capacity, PrefillPrecision precision) throws IOException {
+        Objects.requireNonNull(precision);
+        var mode = NumericMode.fromProperty();
+        return open(gguf, capacity, mode == NumericMode.FAST_EXACT ? PrefillPrecision.PACKED : precision, mode);
+    }
+
+    private static LlamaModel open(Path gguf, int capacity, PrefillPrecision precision, NumericMode mode) throws IOException {
         Objects.requireNonNull(precision);
         long start = System.nanoTime();
         var file = Gguf.open(gguf);
@@ -97,7 +134,11 @@ public final class LlamaModel implements AutoCloseable {
                     .findFirst().orElseThrow(() -> new UnsupportedOperationException("This adapter requires native Apple M4 Max Metal"));
             device = adapter.open();
             boolean allow = precision.reconstructs();
-            var graph = new MetalGraph(device, file, capacity, allow);
+            var opened = device;
+            // fast exact: every kernel is created in the reproducible scope (KitOptions), which fixes its order
+            var graph = mode == NumericMode.FAST_EXACT
+                    ? new org.dynamisengine.gpu.api.compute.kit.KitOptions(true, false).call(() -> new MetalGraph(opened, file, capacity, false, true))
+                    : new MetalGraph(device, file, capacity, allow, false);
             graph.prefillReconstruction(allow);
             var times = new LoadTimes(System.nanoTime()-start, openNs, graph.repackNs(), graph.uploadNs(), graph.rangeNs());
             return new LlamaModel(file, device, graph, capacity, times, precision);
@@ -189,6 +230,9 @@ public final class LlamaModel implements AutoCloseable {
      * the contract v2 kernel.
      */
     public synchronized String attentionKernels() { requireOpen(); return "decode=" + graph.attentionMode() + ", prefill=" + graph.prefillMode(); }
+
+    /** The numeric mode this model was opened in. */
+    public synchronized NumericMode numericMode() { requireOpen(); return graph.fastExact() ? NumericMode.FAST_EXACT : NumericMode.DEFAULT; }
     public synchronized LlamaTokenizer tokenizer() {
         requireOpen();
         if (tokenizer == null) tokenizer = LlamaTokenizer.from(file);
