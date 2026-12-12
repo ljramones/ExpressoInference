@@ -14,7 +14,7 @@ What the measurements found, newest first, with the key numbers, what each findi
 
 ### 2026-12-12: CI's Apple validation jobs failed on Metal compiler-service crashes, not on the code (method lesson)
 - Evidence: at 17:15 and 17:17, MTLCompilerService crashed 33 times (SIGSEGV in `MTLCompilerObject::patchReflection`, under `MTL_SHADER_VALIDATION=1`, macOS 26A434). Two jobs in different repos failed with "dg_pipeline_create_specialized: Unknown Metal failure". The same suite under the same settings passed locally, 2,525 of 2,525, and both jobs passed on rerun. The jobs held the GPU lock throughout and overlapped no other GPU work.
-- Consequence: when a validation job fails with "Unknown Metal failure" at pipeline creation, check `~/Library/Logs/DiagnosticReports` for MTLCompilerService crashes in the job's window before debugging the code, then rerun.
+- Consequence: when a validation job fails with "Unknown Metal failure" at pipeline creation, check `~/Library/Logs/DiagnosticReports` for MTLCompilerService crashes in the job's window before debugging the code. One rerun is allowed, and only when the suite passes locally under CI's settings; if it recurs on the rerun, stop and triage (the maintainer).
 - Record: `phase2a/mtlcompiler-crash-2026-12-12/`; DynamisMLKernels #17 and NNJava #24 reruns.
 
 ### 2026-12-12: C2.4 and C2.5 read a flat page table, not a segment table (assumption disproved)

@@ -472,6 +472,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 ### Phase 7: Batched decode across sessions
 - **Recorded (2026-12-11): GEMM selection above 16 tokens per pass.** Above 16 tokens, the GEMM path is chosen by the whole packed pass's row count (SKINNY up to 16; TILED, or FP16 reconstruction in the default tier, above), so packed prompts aren't batch-invariant today: the engine's packed prompt ingestion is qualified by tolerance. Batching beyond 16 tokens per pass needs GEMM selection independent of the co-packed rows.
 
+- **Recorded (2026-12-12): background pool allocation for KV growth.** 2b's growth pause comes mostly from the new pools' page zero-fill (~38 GB/s; first measurement 217 ms for 32K→64K, 845 ms for 128K→256K), not from the copy. 2b keeps the synchronous growth. Phase 7 allocates the next pools in the background once a cache passes ~75% full, so only the copy blocks a step (the maintainer).
 - **Goal:** Higher aggregate throughput for concurrent agents (decision 1) without changing any session's bits.
 - **Depends on:**
   - 2b (width, KV growth, device sampler);
