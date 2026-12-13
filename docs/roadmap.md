@@ -37,7 +37,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 | 1 | 2026-12-08 | 2026-12-09 | 2 | Campaign 1 (2026-12-08/09) failed the two timing criteria, and the harness was fixed (PR #4). Campaign 2 (2026-12-09) passed everything except the 32K timing criteria, which the maintainer moved to Phase 2b. |
 | R | 2026-12-09 | 2026-12-09 | 3 | NNJava `v0.1.0` (`c9aa0b1`), ExpressoInference `v0.1.0` (`32f9a09`) and NNJavaBridge `v0.1.0` (`a351605`) published. Every bundle was reproducible and leak-scanned, and every download verified. NNJava took 3 attempts: build-info wasn't reproducible and the verifier missed a module, then a scratch path was found. The bridge took 2 (bundle README title). Along the way: the DynamisGPU rename fixes, the home-path guard in all six repos, and the bounds derived from the spread across orders. |
 | 2a | 2026-12-09 | 2026-12-12 | 1 | GO from the maintainer 2026-12-09. Design rules added at the start: the per-operation admission thresholds and a partition count set by key count. W1 (the C2.1 GEMV order) done 2026-12-09: DynamisMLKernels #7, `phase2a/w1-report.md`; 4K decode 0.5–1.3% below 0.1.x. Released DynamisMLKernels `v0.2.0` and ExpressoInference `v0.2.0`; the contract v2 captures frozen in both modes. Gate passed 2026-12-12 on the published 0.2.0: decode 1.059× (4K) and 1.073× (32K) PR #5, 32K prompt 466.8 tok/s. |
-| 2b | — | — | — | |
+| 2b | 2026-12-12 | 2026-12-13 | 1 | Correctness gates all met in both modes (bits 28/28 on the final head; growth, admission, forks, masks and bias, zero allocation). Timing from an overnight run (138 runs at 32K, display on/off blocks) and a 16K probe. Long-context stability met within each display state (0.47% and 0.60% across sets). Growth pause 190–198 ms at 32K and 734–743 ms at 128K. The 1K–32K straight-line fit was not met as specified (+2.60% at 16K), explained by a GPU clock state; the maintainer closed the row with that exception. The 32K flip was diagnosed as a GPU clock state. EI #23 `c9e194d`, NNJava #27 `a58d64b`. Evidence: `phase2b/gate-evidence-2b-2026-12-12.md`. |
 | 3 | — | — | — | |
 | 4 | — | — | — | |
 | 5 | — | — | — | |
@@ -298,6 +298,16 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **The finding:** at 32K, generation flipped from run to run between about 40 and 42.4 tok/s, in both arms of a paired check and over two runs. The flip is machine-wide, not tied to the code under test. The per-experiment canary rejected 24 runs but didn't track the state reliably.
     - **May share a cause** with the reload spread and the transition effect above. These diagnostics record which state each 32K process is in.
     - **Phase 3's 32K baseline waits for its cause** (decision of 2026-12-12).
+- **Closed 2026-12-13** (gate record in the phase table; evidence in `phase2b/gate-evidence-2b-2026-12-12.md`). Outcomes of the diagnostics:
+  - **The 32K two-state flip is a GPU clock state, not the engine.**
+    - The host gap stayed at 1.11–1.18 ms in every state; GPU time and the canary moved.
+    - Display on costs 2.3%. Background load moves display-off runs faster and display-on runs slower.
+    - Power and thermal are excluded.
+  - **Reload spread:** with the sampler's scratch cached, generate()'s spread over 5 consecutive 32K reloads fell to 0.24%, against a median of 0.73% for 0.2.0. decode() didn't change (0.74%).
+  - **The transition effect didn't appear on the 2b head** (one instance): the first 32K run after five 4K runs went 41.48 tok/s, against 41.59–41.69 for the measured runs.
+  - **The depth curve isn't a line:** C2.4's KV read rate rises from 203 GB/s at 1K to 435 GB/s at 32K.
+    - From Phase 3 on, the criterion is each depth within 2% of a fixed non-attention cost plus attention's measured time (a post-hoc change, 2026-12-13).
+    - The 16K miss came from slow-step bursts, a GPU clock transient mostly in the first seconds of decode after a long prefill. Burst positions are random, and every kernel slows 1.2–1.8×.
 - **Out:** any change to summation order; speculative logic; the batch scheduler; grammar.
 - **Exit gate:**
   - **Bits:** byte-identical to 2a's capture at 4K and 32K, for 1–16 rows, including the multi-row head, in default and fast exact mode alike.
@@ -324,7 +334,8 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 
 - **Goal:** Reach MLX's decode efficiency without changing a bit (2026-12-11; llama.cpp parity is an intermediate checkpoint).
 - **Depends on:** 2b (2a's frozen capture and kernels, 2b's multi-row head).
-- **Baseline:** decode through `generate()` (Phase 2a W5). The 32K figure waits until 2b's diagnostics find the cause of the 32K two-state flip (decision of 2026-12-12).
+- **Baseline:** decode through `generate()` (Phase 2a W5), on the 2b head (2026-12-13, display off, 5 runs each): 4K wall 15.39 ms per token, GPU 14.16 ms, host gap 1.23 ms; 32K wall 24.01 ms, GPU 22.74 ms, gap 1.26 ms. The 32K flip that held this figure back is explained (Phase 2b).
+- **Timing protocol for every gate, MLX included (2026-12-13):** display off, and A/B arms interleaved in the same window. Fusions are ranked by unprofiled A/B runs, because the per-dispatch profile misstates small kernels.
 - **In,** ranked by expected gain (appendix; estimates overlap):
   1. A fused attention-input kernel: norm prologue, q|k|v, rope and paged KV write in 1 launch instead of 7 (≈1.3–2.0 ms per step).
   2. o projection and vocab head on the packed uint4 form (≈0.7 ms).

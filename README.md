@@ -16,33 +16,63 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 ## Roadmap and status
 
-**Where we are (2026-12-12):** Phase 2a, the deterministic foundation, is done: same-device determinism, and batch invariance proven in the engine on every row of passes of up to 16 tokens at 4K and 32K, plus a fast exact mode for identical results across devices. Next: the serving foundation (2b), then decode speed to MLX parity.
+**Where we are (2026-12-13):** Phases 2a and 2b are done.
+- **2a, the deterministic foundation:** same-device determinism; batch invariance proven in the engine on every row of passes of up to 16 tokens at 4K and 32K; a fast exact mode for identical results across devices.
+- **2b, the serving foundation**, closed on its projected date, every piece bit-identical to 2a's captures in both modes:
+  - growable KV with admission and a typed refusal at the memory ceiling;
+  - logit masks and bias;
+  - a multi-row vocabulary head;
+  - seeds on fork;
+  - zero allocation per decode step.
+- **The 32K flip is explained:** it was a GPU clock state, moved by the display and by background load, not by the engine.
+
+Next: decode speed to MLX parity, starting with decode pipelining.
 
 | | Decode 4K / 32K | Prompt 4K / 32K |
 |---|---:|---:|
-| Now (defaults, M4 Max) | 65 / 41 tok/s | 723 / 467 tok/s |
+| Now (defaults, M4 Max) | 65 / 41.7 tok/s | 723 / 467 tok/s |
 | Target (MLX parity) | ≥ 82 / 47.5 | 888 / 533 |
 
-*Now: 0.2.0 as published, decode through `generate()`, medians of 5 runs on the 32K protocol (2026-12-12). At 32K, decode has flipped between two states from run to run (about 40 and 42.4 tok/s); Phase 2b's diagnostics look for the cause.*
+*Now: the 2b head (`main`), decode through `generate()`, medians of 5 runs, display off, on the measurement conditions below (2026-12-13). These are 0.2.0's speeds within 0.2 ms per token. 2b added no speed work. The 32K run-to-run flip (about 40 vs 42.4 tok/s) was a GPU clock state, not the engine. Running with the display on cost 2.3%, and background load moved single runs by −4% to +2%.*
+
+**Decode on a common basis.** % of floor = tok/s ÷ (498.7 GB/s ÷ bytes streamed per token: weights plus KV at the mean decode position). The target is 85% of our own floor, which normalizes for format.
+
+| Engine | Model file (SHA-256) | Format | Bytes / token 4K / 32K | Decode tok/s 4K / 32K | % of floor 4K / 32K |
+|---|---|---|---|---:|---:|
+| ExpressoInference 0.2.0, `generate()` | Llama 3.1 8B Instruct `667b0c19…` | Q4_K_M | 5.16 / 8.92 GB | 64.8 / 41.4 | 67.1% / 74.0% |
+| llama.cpp b12977 | Llama 3.1 8B Instruct `667b0c19…` | Q4_K_M | 5.16 / 8.92 GB | 78.4 / 47.3 | 81.2% / 84.6% |
+| MLX 0.32.5 | mlx-community Llama 3.1 8B Instruct 4-bit `08eff50f…` | MLX 4-bit (g64) | 4.77 / 8.53 GB | 88.9 / 49.8 | 85.0% / 85.1% |
+
+*MLX runs its own 4-bit format, which streams about 8.6% fewer bytes per token, so its raw tok/s isn't like for like with the Q4_K_M rows; % of floor is. llama.cpp and MLX are Phase 1's record (2026-12-09); ExpressoInference is the 2a gate campaign (2026-12-12).*
+
+**Measurement conditions.** From 2026-12-13, every timing gate runs under the same conditions, including the MLX and llama.cpp runs:
+- the M4 Max on AC power, in High Power mode, under a wake assertion;
+- the display off;
+- no CI jobs or builds running;
+- arms compared A/B are interleaved in the same window, never run in separate sessions;
+- background CPU, memory pressure and swap logged for every run;
+- the machine itself set up for benchmarking (since 2026-12-13): automatic App Store updates off; lock screen and wallpaper a still image, with no Aerial and no screen saver.
+
+Why: in Phase 2b's overnight run, display-on runs were 2.3% slower at 32K, and background load moved single runs between GPU states, from 4% slower to 2% faster.
 
 | Phase | What | Status | Date |
 |---|---|---|---|
 | 1 | Baseline and benchmarks | Done | 2026-12-09 |
 | 2a | Deterministic kernels, contract v2, fast exact mode | Done | 2026-12-12 |
-| 2b | Serving foundation (KV growth, masks, zero allocation) | Next | ~2026-12-14 |
-| 3 | Decode speed to MLX parity | Planned | ~2026-12-17 |
-| 4 | Prompt-lookup speculation (parallel with 3) | Planned | ~2026-12-17 |
-| — | Prompt processing to MLX parity | Planned | ~2026-12-20 |
-| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-22 |
-| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-25 |
-| 7 | Batching and serving | Planned | ~2026-12-29 |
-| 8 | Structured output | Planned | ~2027-01-01 |
-| 9 | Drafter speculation | Planned | ~2027-01-04 |
-| 10 | Mixture-of-experts models | Planned | ~2027-01-08 |
-| 11 | gpt-oss | Planned | ~2027-01-11 |
-| 12 | Hybrid linear-attention models | Planned | ~2027-01-15 |
+| 2b | Serving foundation (KV growth, masks, zero allocation) | Done | 2026-12-13 |
+| 3 | Decode speed to MLX parity | Planned | ~2026-12-16 |
+| 4 | Prompt-lookup speculation (parallel with 3) | Planned | ~2026-12-16 |
+| — | Prompt processing to MLX parity | Planned | ~2026-12-19 |
+| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-21 |
+| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-24 |
+| 7 | Batching and serving | Planned | ~2026-12-28 |
+| 8 | Structured output | Planned | ~2026-12-31 |
+| 9 | Drafter speculation | Planned | ~2027-01-03 |
+| 10 | Mixture-of-experts models | Planned | ~2027-01-07 |
+| 11 | gpt-oss | Planned | ~2027-01-10 |
+| 12 | Hybrid linear-attention models | Planned | ~2027-01-14 |
 
-*Dates are projections from the pace so far, revised at each phase gate, not commitments. Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
+*Dates are projections from the pace so far, revised at each phase gate, not commitments. Last revised at 2a's close (2026-12-12). Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
 
 What the measurements found along the way, including the hypotheses they disproved, is in the [research log](docs/research-log.md).
 
