@@ -511,10 +511,10 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **Why it matters:** once several streams run, extra rows stop being free. MLX's batch 4 gives 2.34× single, not 4×.
     - **Policy:** the scheduler shrinks the draft width as active sessions rise, and turns drafting off at a session count set by measurement.
   - **Prefix caching (2026-12-13; was an optional prefix index):** KV for an identical prompt prefix is reused across requests.
-    - **Determinism rule:** prefill runs in chunks at fixed absolute positions (multiples of 512 tokens), and cached KV blocks align to those boundaries. So a prefix's KV has the same bits whether it was computed alone, as part of a longer prompt, or reused from the cache.
-    - **What it reuses:** only whole aligned chunks computed with the same history from position 0. Never pages written by decode, and never a partial chunk: a prefix's partial last chunk is recomputed.
-    - **Why so narrow:** under Phase 2a's prefill contract, a token's KV bits depend on its history and the prefill chunking, so KV written by decode or by a partial chunk has different bits from a fresh prefill. Wider reuse would make output depend on what happens to be cached.
-    - **What it changes:** today an append is chunked from its own first token. Under the rule, an append that doesn't start on a multiple of 512 first runs a partial chunk up to the next boundary. That changes those appends' chunking, and with it their bits: a versioned prefill-chunking change under amendment A (Rule A), with its own captures, made in Phase 7. Prompts from position 0 (the frozen captures) are unchanged.
+    - **Determinism rule:** cold prefill (from position 0, so already aligned) and cache-hit resumption run in chunks at fixed absolute positions, multiples of 512 tokens, and cached KV blocks align to those boundaries. So a prefix's KV has the same bits whether it was computed alone, as part of a longer prompt, or reused from the cache.
+    - **What the cache stores:** only full aligned blocks produced by prefill chunks. On a hit, the request resumes at the last 512 boundary at or before the prefix's end and recomputes the partial tail.
+    - **Session appends are unchanged:** they keep chunking from their own first token, as today. No contract version changes.
+    - **Limitation:** KV produced by decode (one-row passes, such as an earlier response) isn't eligible for reuse, because cold prefill computes those positions in larger passes and, under Phase 2a's prefill contract, a token's KV bits depend on its history and the prefill chunking.
     - **Who it serves:** in-process agents keep their sessions and don't re-send transcripts, so the cache mainly serves unrelated sessions that share long prompts.
   - **Admission:** checked against the KV ceiling.
   - **Step-time cost model (TileKV, arXiv 2612.12029; 2026-12-09):**
