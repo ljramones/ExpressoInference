@@ -748,13 +748,20 @@ public final class LlamaModel implements AutoCloseable {
             }
         }
 
+        /** Steps the last pipelined generate() submitted before reading the previous token (test hook: the rules drain some). */
+        private int aheadSteps;
+        int stepsSubmittedAhead() { return aheadSteps; }
+
         /**
          * Phase 3 decode pipelining (design note 1R; the maintainer's review rules of 2026-12-12 20:20). While step n
          * runs, step n + 1 is already submitted: its first dispatch gathers the token step n drew on the device. The host
          * reads token n afterwards and decides:
          * <ul>
          *   <li>Rule 1, growth: a step that needs a pool growth isn't submitted ahead. The pipeline drains (step n
-         *       completes), then the step is submitted the unpipelined way, whose growth sees final KV.</li>
+         *       completes), then the step is submitted the unpipelined way, whose growth sees final KV. The same holds
+         *       for any step that takes a page (a new page every 64 tokens, or a shared page's copy): the host writes
+         *       its page-table entry, which can't overlap the step in flight (DynamisGPU refuses to map a buffer with
+         *       in-flight work). One unpipelined step per page.</li>
          *   <li>Rule 2, limits: no step is submitted beyond maxNewTokens. The last token's KV append runs unpipelined, as
          *       before. Capacity was checked for the whole request up front, so no step passes it either.</li>
          *   <li>Rule 3, stops: when token n stops, step n + 1 is already in flight. It appended token n at its position
@@ -770,12 +777,15 @@ public final class LlamaModel implements AutoCloseable {
             if (last>0) appendTo(sequence, Arrays.copyOf(ids,last), new int[0], MetalGraph.BATCH);
             var current = graph.submitDraw(sequence, ids, last, ids.length-last, settings, precision.reconstructs(), bias);
             int count = 0;
+            aheadSteps = 0;
             while (true) {
                 MetalGraph.Pending next = null;
                 try {
                     // the step drawing token count + 1, submitted before token count is read (rules 1 and 2)
-                    if (count + 1 < tokens.length && !graph.growthPending(sequence, 1))
+                    if (count + 1 < tokens.length && !graph.pagePending(sequence)) {
                         next = graph.submitDrawFromDevice(sequence, settings, bias);
+                        aheadSteps++;
+                    }
                     var completing = current;
                     current = null;   // completeDraw closes it, whether or not it throws
                     int token = graph.completeDraw(completing);
@@ -793,7 +803,7 @@ public final class LlamaModel implements AutoCloseable {
                         }
                         return count;
                     }
-                    // rule 1: no step went ahead because a growth was pending; step count is complete, so grow now
+                    // rule 1: no step went ahead because it takes a page (maybe a growth); step count is complete, so take it now
                     current = next != null ? next : graph.submitDraw(sequence, new int[]{token}, 0, 1, settings, precision.reconstructs(), bias);
                     next = null;
                 } catch (RuntimeException | Error failure) {

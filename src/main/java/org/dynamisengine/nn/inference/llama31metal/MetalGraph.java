@@ -704,6 +704,15 @@ final class MetalGraph implements AutoCloseable {
         return cache.pagesNeeded(seq, rows) > cache.stats().free();
     }
 
+    /**
+     * Whether one more position of {@code seq} takes a page: a new page (one in 64 tokens), a shared page's copy, or a
+     * growth ({@link #growthPending} implies it). The host writes that page's table entry, and DynamisGPU won't map a
+     * buffer that a step in flight is bound to, so the pipeline drains first (rule 1, widened 2026-12-13).
+     */
+    boolean pagePending(PagedKvCache.Sequence seq) {
+        return cache.pagesNeeded(seq, 1) > 0;
+    }
+
     /** Test hook: the gather's FP16 rows for {@code ids}, as bytes (row t at 2 * D * t). */
     byte[] gatherEmbeddings(int[] ids) {
         embeddingTable();
@@ -751,10 +760,12 @@ final class MetalGraph implements AutoCloseable {
         try {
             boolean profiled = profileDispatches;
             if (profiled) e.profile();
+            // one error batch per single-row step: three slots per layer, and the device-side gather's (no allocation)
+            var errors = count == 1 ? e.batchErrors(layers.length * ERROR_SLOTS_PER_LAYER + (deviceToken ? 1 : 0)) : null;
             if (deviceToken) {
                 // The previous step's sampler wrote its token at token[0]; the queue runs steps in order.
                 e.label("embed");
-                embedding.encode(e, token, 1, embedTable, embedBuffer, x0, D);
+                embedding.encode(e, token, 1, embedTable, embedBuffer, x0, D, errors);
                 e.label(null);
                 try (var p = positions.slice(0, pos.capacity())) { e.upload(p, pos.array()); }
             } else {
@@ -765,7 +776,6 @@ final class MetalGraph implements AutoCloseable {
             for (var segment : segments) cache.reserve(e, segment.sequence(), segment.count());
             var kv = cache.stats();
             highWaterPages = Math.max(highWaterPages, kv.pages() - kv.free());
-            var errors = count == 1 ? e.batchErrors(layers.length * ERROR_SLOTS_PER_LAYER) : null;
             for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, errors, reconstruct);
             var reads = new GpuReadback[draw == null ? outputs.length : 0];
             GpuReadback drawn = null, finiteRead = null;
