@@ -694,6 +694,7 @@ Ideas with a trigger, not yet in a phase. Each names what would make it worth sc
 | Idea | Trigger | Prerequisite | Determinism | References |
 |---|---|---|---|---|
 | **Persistent decode megakernel:** one long-running kernel executes the decode step's instructions in place of one launch per operation (Hazy Research's "No Bubbles" reaches ~78% of H100 bandwidth on Llama-3.2-1B). Not Phase 3. | A host or launch gap left after Phase 3's pipelining and fusions; or small models in Phase 6, where per-launch overhead dominates. | Prove a forward-progress guarantee for spinning threadgroups on Metal and Vulkan (cross-threadgroup counters with ordered visibility) before any kernel work. | Counters gate only when an instruction starts; each instruction's reduction order stays fixed by the contract. | "No Bubbles" (Hazy Research, 2025-05-27); HazyResearch/Megakernels (Sources). |
+| **SealKV for the quantized KV cache:** K4V4 at 4.41 bits per value; the 32K floor would rise from about 56 to about 85 tok/s. The lead reference for the long-context track (after Phase 7), alongside the simpler K8/V4 plan. | The long-context track opens (after Phase 7). | Measure on Apple, against plain K8/V4 or INT4: the encode cost per sealed 16-token block, and the reconstruction cost inside C2.4's inner loop. | If adopted: an opt-in mode with its own captures and KL gate, a fixed rotation seed, deterministic encoding, sealing by position only. | SealKV (Sources); details under "Long context: quantized KV cache". |
 
 ## Sources (design references; added 2026-12-13)
 
