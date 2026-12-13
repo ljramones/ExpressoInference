@@ -33,7 +33,7 @@ Next: decode speed to MLX parity, starting with decode pipelining.
 | Now (defaults, M4 Max) | 65 / 41.7 tok/s | 723 / 467 tok/s |
 | Target (MLX parity) | ≥ 82 / 47.5 | 888 / 533 |
 
-*Now: the 2b head (`main`), decode through `generate()`, medians of 5 runs under the measurement conditions below (2026-12-13). These are 0.2.0's speeds within 0.2 ms per token. 2b added no speed work. The 32K run-to-run flip (about 40 vs 42.4 tok/s) was a GPU clock state, not the engine. Running with the display on cost 2.3%, and background load moved single runs by −4% to +2%.*
+*Now: the 2b head (`main`), decode through `generate()`, medians of 5 runs, display off, on the measurement conditions below (2026-12-13). These are 0.2.0's speeds within 0.2 ms per token. 2b added no speed work. The 32K run-to-run flip (about 40 vs 42.4 tok/s) was a GPU clock state, not the engine. Running with the display on cost 2.3%, and background load moved single runs by −4% to +2%.*
 
 **Decode on a common basis.** % of floor = tok/s ÷ (498.7 GB/s ÷ bytes streamed per token: weights plus KV at the mean decode position). The target is 85% of our own floor, which normalizes for format.
 
@@ -50,7 +50,8 @@ Next: decode speed to MLX parity, starting with decode pipelining.
 - the display off;
 - no CI jobs or builds running;
 - arms compared A/B are interleaved in the same window, never run in separate sessions;
-- background CPU, memory pressure and swap logged for every run.
+- background CPU, memory pressure and swap logged for every run;
+- the machine itself set up for benchmarking (since 2026-12-13): automatic App Store updates off; lock screen and wallpaper a still image, with no Aerial and no screen saver.
 
 Why: in Phase 2b's overnight run, display-on runs were 2.3% slower at 32K, and background load moved single runs between GPU states, from 4% slower to 2% faster.
 

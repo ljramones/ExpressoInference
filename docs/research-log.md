@@ -22,6 +22,7 @@ What the measurements found, newest first, with the key numbers, what each findi
   - **Power and thermal are excluded:** AC and High Power mode all night, no thermal warning, no sleep, no memory pressure.
 - Consequence:
   - Every timing gate, MLX included, runs with the display off and A/B arms interleaved (README, Measurement conditions).
+  - The bench environment changed (the maintainer, 2026-12-13 10:18): automatic App Store updates are off, and the lock screen and wallpaper are a still image, with no Aerial and no screen saver. Those were the two background loads behind the overnight states. The 16K probe (10:20–10:41) ran with these settings.
   - Long-context stability is judged within one display state; it reproduced in both (0.47% and 0.60% across sets).
   - Phase 3's 32K baseline is the 2b head's.
   - The mechanism, a shared performance state set by total load, is a hypothesis.
