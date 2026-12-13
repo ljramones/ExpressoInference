@@ -358,6 +358,9 @@ final class MetalGraph implements AutoCloseable {
         return new Weight(b + "attn_qkv", packed.matrix(), upload(packed.bytes()), false);
     }
 
+    /** Phase 3: the single-row q|k|v kernel ({@value #QKV_SINGLE_PROPERTY}=true), every layer, both v formats. */
+    static final String QKV_SINGLE_PROPERTY = "expresso.qkvSingle";
+    private final boolean qkvSingle = Boolean.getBoolean(QKV_SINGLE_PROPERTY);
     static final String FUSED_QKV_PROPERTY = "expresso.fusedQkv";
     private final boolean fusedQkvEnabled = Boolean.getBoolean(FUSED_QKV_PROPERTY);
     private int fusedLayers;
@@ -420,7 +423,17 @@ final class MetalGraph implements AutoCloseable {
         norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
         GpuBuffer qIn = q, kIn = k, vIn = v;
         GpuBuffer qSlice = null, kSlice = null, vSlice = null;
-        if (m == 1 && b.qkv != null) {   // Phase 3 prototype: one dispatch for q|k|v, then views of its 6,144 outputs
+        if (m == 1 && qkvSingle && quant.supportsPackedQkv()) {
+            // Phase 3 (the maintainer, 2026-12-13): DynamisMLKernels' single-row q|k|v dispatch, every layer (v in Q4_K or
+            // Q6_K); each row keeps its SKINNY order (C2.1), so the bits equal the three separate projections
+            captureInput(e, b.q, norm, 1);
+            captureInput(e, b.k, norm, 1);
+            captureInput(e, b.v, norm, 1);
+            quant.encodePackedQkv(e, norm, b.q.shape, b.q.data, b.k.shape, b.k.data, b.v.shape, b.v.data, qkv);
+            qIn = qSlice = qkv.slice(0, 2L * D);
+            kIn = kSlice = qkv.slice(2L * D, 2L * KD);
+            vIn = vSlice = qkv.slice(2L * (D + KD), 2L * KD);
+        } else if (m == 1 && b.qkv != null) {   // Phase 3 prototype: one dispatch for q|k|v, then views of its 6,144 outputs
             project(e,norm,b.qkv,qkv,1,Epilogue.NONE,null,null,reconstruct);
             qIn = qSlice = qkv.slice(0, 2L * D);
             kIn = kSlice = qkv.slice(2L * D, 2L * KD);
