@@ -80,7 +80,7 @@ final class MetalGraph implements AutoCloseable {
     private final Layer[] layers = new Layer[32];
     private final Weight head;
     private final float epsilon;
-    private final GpuBuffer freq, finalNorm, logits, token, x0, x1, norm, q, k, v, qr, kr, heads, attnOutput, tokenOutput, mid, up, gate, positions;
+    private final GpuBuffer freq, finalNorm, logits, token, x0, x1, norm, q, k, v, qr, kr, qkv, heads, attnOutput, tokenOutput, mid, up, gate, positions;
     private long repackNs, uploadNs, rangeNs;
     private final boolean allowReconstruction;
     /** Fast exact mode (contract v2 C2.8): built inside KitOptions' reproducible scope; C2.4 required, no C2.5. */
@@ -182,7 +182,7 @@ final class MetalGraph implements AutoCloseable {
         if (capture == null || m != 1 || !capture.wants(w.name())) return;
         try (var row = in.slice(0, 2L * w.shape().cols())) { captured.add(new Captured(w.name(), e.download(row))); }
     }
-    private record Layer(GpuBuffer n1, GpuBuffer n2, Weight q, Weight k, Weight v, Weight o, Weight up, Weight gate, Weight down) {}
+    private record Layer(GpuBuffer n1, GpuBuffer n2, Weight q, Weight k, Weight v, Weight o, Weight up, Weight gate, Weight down, Weight qkv) {}
     long repackNs() { return repackNs; }
     long uploadNs() { return uploadNs; }
     long rangeNs() { return rangeNs; }
@@ -265,7 +265,7 @@ final class MetalGraph implements AutoCloseable {
             layers[i]=new Layer(vector(b+"attn_norm.weight"), vector(b+"ffn_norm.weight"),
                     weight(b+"attn_q.weight",D,D), weight(b+"attn_k.weight",KD,D), weight(b+"attn_v.weight",KD,D),
                     weight(b+"attn_output.weight",D,D), weight(b+"ffn_up.weight",F,D), weight(b+"ffn_gate.weight",F,D),
-                    weight(b+"ffn_down.weight",D,F));
+                    weight(b+"ffn_down.weight",D,F), fusedQkv(b));
         }
         finalNorm=vector("output_norm.weight");
         head=weight("output.weight",VOCAB,D);
@@ -274,7 +274,7 @@ final class MetalGraph implements AutoCloseable {
         token=buffer(16);
         positions=buffer(4L*BATCH);
         x0=activation(D); x1=activation(D); norm=activation(D);
-        q=activation(D); k=activation(KD); v=activation(KD); qr=activation(D); kr=activation(KD);
+        q=activation(D); k=activation(KD); v=activation(KD); qr=activation(D); kr=activation(KD); qkv=buffer(2L*(D+2*KD));
         heads=activation(D); attnOutput=activation(D); tokenOutput=activation(D); mid=activation(D);
         up=activation(F); gate=activation(F);
         if (decodeAttention != null) decodePartials = buffer(decodeAttention.partialsBytes(H, C24_ROWS, HD));
@@ -342,6 +342,28 @@ final class MetalGraph implements AutoCloseable {
         bytes.asFloatBuffer().put(data);
         return upload(bytes.array());
     }
+    /**
+     * Phase 3 prototype ({@value #FUSED_QKV_PROPERTY}=true): q, k and v stacked into one 6,144-row weight, read by one
+     * SKINNY dispatch per single-row decode step. Each row keeps its C2.1 order (it depends on k, not on n or on the
+     * other rows), so the bits can't change; the test compares them with the unfused path. Layers whose q, k and v differ
+     * in format (a Q6_K v) stay unfused. No timing claims: prototype only.
+     */
+    private Weight fusedQkv(String b) {
+        if (!fusedQkvEnabled) return null;
+        String q = b + "attn_q.weight", k = b + "attn_k.weight", v = b + "attn_v.weight";
+        if (!file.sameType(q, k, v)) return null;
+        var packed = file.stacked(q, k, v);
+        if (packed.matrix().rows() != D + 2 * KD || packed.matrix().cols() != D) throw new IllegalStateException("stacked q|k|v shape");
+        fusedLayers++;
+        return new Weight(b + "attn_qkv", packed.matrix(), upload(packed.bytes()), false);
+    }
+
+    static final String FUSED_QKV_PROPERTY = "expresso.fusedQkv";
+    private final boolean fusedQkvEnabled = Boolean.getBoolean(FUSED_QKV_PROPERTY);
+    private int fusedLayers;
+    /** Layers whose q|k|v run as one dispatch (prototype; 0 unless the property is set). */
+    int fusedQkvLayers() { return fusedLayers; }
+
     private Weight weight(String name,int rows,int cols) {
         var desc=file.tensor(name);
         if (desc.rows()!=rows || desc.cols()!=cols) throw new IllegalArgumentException(name+" shape");
@@ -376,27 +398,45 @@ final class MetalGraph implements AutoCloseable {
     }
     private record Rows(PagedKvCache.Sequence sequence, int start, int offset, int count) {}
 
-    private void layer(GpuCommandEncoder e, List<Rows> segments, int i, int m, GpuBuffer in, GpuBuffer out,
-            GpuCommandEncoder.ErrorBatch errors, boolean reconstruct) {
-        Layer b=layers[i];
-        norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
-        project(e,norm,b.q,q,m,Epilogue.NONE,null,null,reconstruct);
-        project(e,norm,b.k,k,m,Epilogue.NONE,null,null,reconstruct);
-        project(e,norm,b.v,v,m,Epilogue.NONE,null,null,reconstruct);
-        // GGUF Q and K rows are already permuted to the GGML adjacent-pair convention.
-        rope.encode(e,q,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),errors);
-        rope.encode(e,k,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),errors);
+    /** Attention for every segment of the pass: rotated q and k from qr and kr, values from {@code values}. */
+    private void attention(GpuCommandEncoder e, List<Rows> segments, int i, GpuBuffer values, GpuCommandEncoder.ErrorBatch errors) {
         for (Rows segment : segments) {
             if (segments.size() == 1) {
-                attend(e, i, segment, kr, v, qr, tokenOutput, errors);
+                attend(e, i, segment, kr, values, qr, tokenOutput, errors);
             } else {
                 try (var keyRows = kr.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
-                     var valueRows = v.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
+                     var valueRows = values.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
                      var queryRows = qr.slice(2L * D * segment.offset(), 2L * D * segment.count());
                      var outputRows = tokenOutput.slice(2L * D * segment.offset(), 2L * D * segment.count())) {
                     attend(e, i, segment, keyRows, valueRows, queryRows, outputRows, errors);
                 }
             }
+        }
+    }
+
+    private void layer(GpuCommandEncoder e, List<Rows> segments, int i, int m, GpuBuffer in, GpuBuffer out,
+            GpuCommandEncoder.ErrorBatch errors, boolean reconstruct) {
+        Layer b=layers[i];
+        norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
+        GpuBuffer qIn = q, kIn = k, vIn = v;
+        GpuBuffer qSlice = null, kSlice = null, vSlice = null;
+        if (m == 1 && b.qkv != null) {   // Phase 3 prototype: one dispatch for q|k|v, then views of its 6,144 outputs
+            project(e,norm,b.qkv,qkv,1,Epilogue.NONE,null,null,reconstruct);
+            qIn = qSlice = qkv.slice(0, 2L * D);
+            kIn = kSlice = qkv.slice(2L * D, 2L * KD);
+            vIn = vSlice = qkv.slice(2L * (D + KD), 2L * KD);
+        } else {
+            project(e,norm,b.q,q,m,Epilogue.NONE,null,null,reconstruct);
+            project(e,norm,b.k,k,m,Epilogue.NONE,null,null,reconstruct);
+            project(e,norm,b.v,v,m,Epilogue.NONE,null,null,reconstruct);
+        }
+        try {
+        // GGUF Q and K rows are already permuted to the GGML adjacent-pair convention.
+        rope.encode(e,qIn,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),errors);
+        rope.encode(e,kIn,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),errors);
+        attention(e, segments, i, vIn, errors);
+        } finally {
+            if (qSlice != null) { qSlice.close(); kSlice.close(); vSlice.close(); }
         }
         project(e,tokenOutput,b.o,mid,m,Epilogue.NONE.withResidual(),null,in,reconstruct);
         norms.encode(e,Norms.Kind.RMS,mid,null,null,b.n2,null,norm,Norms.Shape.of(m,D,epsilon));

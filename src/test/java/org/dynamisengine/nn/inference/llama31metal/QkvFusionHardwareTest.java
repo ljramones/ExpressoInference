@@ -1,0 +1,58 @@
+package org.dynamisengine.nn.inference.llama31metal;
+
+import java.lang.reflect.Field;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.SplittableRandom;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Phase 3 prototype gate (Larry, 2026-12-12 19:10): the fused q|k|v GEMV (one 6,144-row SKINNY dispatch per single-row
+ * decode step, {@code -Dexpresso.fusedQkv=true}) gives the unfused path's logits bit for bit, in both numeric modes:
+ * the same prefill, then decode steps with logits read back. (The 4K and 32K captures are checked by
+ * phase3/fused-qkv-gate.sh.) Prototype only: no timing.
+ */
+@EnabledIfSystemProperty(named = "nnjava.test.gguf", matches = ".+")
+class QkvFusionHardwareTest {
+    private static int[] prompt(int n, long seed) {
+        var r = new SplittableRandom(seed);
+        int[] ids = new int[n];
+        ids[0] = 128000;
+        for (int i = 1; i < n; i++) ids[i] = 1000 + r.nextInt(20000);
+        return ids;
+    }
+
+    private static List<float[]> decode(Path file, LlamaModel.NumericMode mode, boolean fused, int[] layers) throws Exception {
+        if (fused) System.setProperty(MetalGraph.FUSED_QKV_PROPERTY, "true");
+        try (var model = LlamaModel.open(file, 4096, mode); var s = model.session()) {
+            Field g = LlamaModel.class.getDeclaredField("graph");
+            g.setAccessible(true);
+            layers[0] = ((MetalGraph) g.get(model)).fusedQkvLayers();
+            var out = new ArrayList<float[]>();
+            s.append(prompt(300, 21));
+            int[] steps = prompt(33, 22);
+            for (int i = 1; i < steps.length; i++) out.add(s.append(new int[] {steps[i]}, 0)[0]);
+            return out;
+        } finally {
+            System.clearProperty(MetalGraph.FUSED_QKV_PROPERTY);
+        }
+    }
+
+    @Test void fusedQkvDecodeIsBitIdenticalToUnfused() throws Exception {
+        var file = Path.of(System.getProperty("nnjava.test.gguf"));
+        for (var mode : LlamaModel.NumericMode.values()) {
+            int[] fusedLayers = new int[1], none = new int[1];
+            var plain = decode(file, mode, false, none);
+            var fused = decode(file, mode, true, fusedLayers);
+            assertEquals(0, none[0]);
+            assertTrue(fusedLayers[0] > 0, "some layers fuse");
+            for (int i = 0; i < plain.size(); i++) assertArrayEquals(plain.get(i), fused.get(i), mode + ": decode step " + i);
+            System.out.printf("fused qkv %s: %d of 32 layers fused (the rest have a Q6_K v); %d decode steps bit-identical to unfused%n",
+                    mode, fusedLayers[0], plain.size());
+        }
+    }
+}
