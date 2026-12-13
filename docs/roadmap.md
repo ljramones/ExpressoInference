@@ -13,6 +13,7 @@ and carry no time estimate; the README's dates are projections from the pace so 
 | 2a | Determinism foundation: the window for changing summation order | 1 | L |
 | 2b | Serving foundation (order-preserving) | 2a | M |
 | 3 | Decode efficiency to parity (order-preserving only) | 2b | M–L |
+| 3·O | Observability: a Phase 3 slice after its gate work, off the critical path; Phase 7 extends it (added 2026-12-13) | 2b | S |
 | 4 | Speculative I: prompt-lookup drafter | 2b | M |
 | 5 | General llama | 1, 2b, 3 | L |
 | 6 | Families: Qwen3 dense, Gemma 3 | 5 | M–L |
@@ -348,6 +349,18 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   Every kernel takes shapes as parameters (amendment F). The 8B fused kernels become specializations the planner selects.
 
   **Fused-kernel rule (2026-12-09).** Every fused kernel declares its rounding points: where it rounds to FP16, or to 2a's chosen intermediate precision. Those points must match the unfused graph. Each fused kernel also has a byte-equality test against the unfused composition, following the existing `fusedFfnMatchesDependentSkinnyWithRoundedUp` pattern.
+- **Observability slice (added 2026-12-13; size S):** after the gate work, and not on its critical path. It extends Phase 1's observability API (time to first token, inter-token latency, `profile()`, KV high-water).
+  - **JFR events:** prefill, decode step, sampler, KV growth, admission.
+  - **Per step:** wall time, GPU time (command-buffer timestamps) and host gap, with a slow-step flag (> 105% of a rolling median).
+  - **Per request:** time to first token, prompt tok/s, inter-token latency p50/p95/p99, tokens, stop reason.
+  - **Efficiency:** achieved bandwidth and % of the memory floor.
+  - **KV:** pages admitted, used and free; growth events and their pause; refusals.
+  - **A metrics snapshot record,** with no new dependencies. Users bridge it to Prometheus or OpenTelemetry themselves.
+  - **A reproducibility receipt per request:** contract version, numeric mode, kernel bundle hash, model hash, seed, sampler settings.
+  - **Rules:**
+    - **Observability must not change any bit.** Gate: the four frozen captures stay byte-identical with metrics on.
+    - **Overhead with metrics on is < 0.5% of a 4K step,** measured.
+    - **Per-kernel profiling stays a diagnostic,** off by default.
 - **Out:**
   - any change in reduction order (8–16 lanes per row moved to Phase 2a);
   - new models;
@@ -497,16 +510,19 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **The constraint:** speculation and batching share the 16-row width. With k = 4 drafts (5 rows each), only 3 sessions fit in one pass.
     - **Why it matters:** once several streams run, extra rows stop being free. MLX's batch 4 gives 2.34× single, not 4×.
     - **Policy:** the scheduler shrinks the draft width as active sessions rise, and turns drafting off at a session count set by measurement.
-  - **Prefix index (optional):**
-    - **What it reuses:** only full 512-row prefill chunks computed with the same history, aligned from position 0. Never pages written by decode, and never partial chunks.
-    - **Why so narrow:** under Phase 2a's prefill contract, KV written by decode or by a partial chunk has different bits from a fresh prefill, so wider reuse would make output depend on what happens to be cached.
-    - **Priority:** in-process agents keep their sessions and don't re-send transcripts, so the index mainly serves unrelated sessions that share long prompts.
+  - **Prefix caching (2026-12-13; was an optional prefix index):** KV for an identical prompt prefix is reused across requests.
+    - **Determinism rule:** prefill runs in chunks at fixed absolute positions (multiples of 512 tokens), and cached KV blocks align to those boundaries. So a prefix's KV has the same bits whether it was computed alone, as part of a longer prompt, or reused from the cache.
+    - **What it reuses:** only whole aligned chunks computed with the same history from position 0. Never pages written by decode, and never a partial chunk: a prefix's partial last chunk is recomputed.
+    - **Why so narrow:** under Phase 2a's prefill contract, a token's KV bits depend on its history and the prefill chunking, so KV written by decode or by a partial chunk has different bits from a fresh prefill. Wider reuse would make output depend on what happens to be cached.
+    - **What it changes:** today an append is chunked from its own first token. Under the rule, an append that doesn't start on a multiple of 512 first runs a partial chunk up to the next boundary. That changes those appends' chunking, and with it their bits: a versioned prefill-chunking change under amendment A (Rule A), with its own captures, made in Phase 7. Prompts from position 0 (the frozen captures) are unchanged.
+    - **Who it serves:** in-process agents keep their sessions and don't re-send transcripts, so the cache mainly serves unrelated sessions that share long prompts.
   - **Admission:** checked against the KV ceiling.
   - **Step-time cost model (TileKV, arXiv 2612.12029; 2026-12-09):**
     - **Model:** step time = a decode term a + b·C (C the cached-context tokens read), a row term, and an attention term. It counts cached-context reads, which dominate long-context steps.
     - **Fitting:** the coefficients are fitted from measured steps on each device and published with the scheduler.
     - **Admission:** appends (prefill-form rows over a long prefix) are admitted only while every decoding session stays within its latency target.
   - **Per session:** streaming and cancellation.
+  - **Observability (2026-12-13):** queue time, batch occupancy, preemptions, scheduler decisions and KV-cache usage, added to Phase 3's metrics snapshot and JFR events under the same rules (no bit changes; overhead measured).
   - **Chunked prefill (2026-12-11):** the scheduler interleaves prompt chunks with decode, so a long prompt doesn't stall the sessions already decoding.
   - **Vector path against matrix units (2026-12-09; restated by D9, 2026-12-11):**
     - **Measure** multi-row throughput on the vector (SKINNY) path for m = 1 to 16.
@@ -517,8 +533,8 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Bits:** every session's tokens are byte-identical to its solo run in the same configuration, with and without prompt lookup.
   - **Throughput:** aggregate 4K decode ≥ 2.0× single at 4 sessions and ≥ 3.0× at 8. MLX reaches 2.3× at 4.
   - **Lookup never costs throughput:** aggregate throughput with prompt lookup on is never below lookup off, at 1, 2, 4 and 8 sessions.
-  - **Prefix index (if built):**
-    - a cache hit and a cache miss give byte-identical output;
+  - **Prefix caching:**
+    - a cache hit equals cold compute, bit for bit, in both numeric modes;
     - time to first token on a pinned multi-turn transcript is measured and published.
   - **Latency:** p95 inter-token latency ≤ 1.5× solo at 4 sessions.
   - **Cost model:** predicted against measured step time is published, including steps with an append admitted. With appends arriving, decoding sessions stay within their latency target.
@@ -633,6 +649,15 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 - **Why:** at 32K context, the floor rises from about 56 to about 77 tok/s on Llama 3.1 8B (the KV read per generated token falls from about 4.3 GB to about 1.6 GB, plus scales).
 - **Supersedes** the deferred INT8 KV item (one scale per token and KV head, stored quantized and dequantized to FP16 on read on M4). That design is the starting point.
 - **Finer groups (2026-12-11):** the accuracy gates also compare scales per group of 32 dimensions, which Magnitude uses and which 4-bit values may need.
+- **Leading reference (2026-12-13): SealKV** (see Sources), alongside the simpler K8/V4 plan. Its K4V4 stores 4.41 bits per value, which would cut the 32K KV read from about 4.3 GB to about 1.2 GB per token: the 32K floor would rise from about 56 to about 85 tok/s.
+  - **Measured on Apple before choosing,** against a plain K8/V4 or INT4 baseline:
+    - the encode cost per sealed 16-token block;
+    - the reconstruction cost inside C2.4's inner loop (on H100, their table lookup is a named bottleneck).
+  - **Contract terms if adopted:**
+    - an opt-in mode with its own captures and KL gate;
+    - a fixed rotation seed;
+    - deterministic encoding;
+    - sealing a function of position only, so prefill and decode reach the same state.
 - **Size (relative):** M.
 
 ### Track: quant-type coverage (cross-cutting; added 2026-12-11)
@@ -661,3 +686,20 @@ Prerequisites, all useful on Apple too:
 - a direct backend-to-backend identity test (thin today).
 
 Nothing else until there is access to the hardware.
+
+## Ideas (unscheduled; added 2026-12-13)
+
+Ideas with a trigger, not yet in a phase. Each names what would make it worth scheduling and what must be proved first.
+
+| Idea | Trigger | Prerequisite | Determinism | References |
+|---|---|---|---|---|
+| **Persistent decode megakernel:** one long-running kernel executes the decode step's instructions in place of one launch per operation (Hazy Research's "No Bubbles" reaches ~78% of H100 bandwidth on Llama-3.2-1B). Not Phase 3. | A host or launch gap left after Phase 3's pipelining and fusions; or small models in Phase 6, where per-launch overhead dominates. | Prove a forward-progress guarantee for spinning threadgroups on Metal and Vulkan (cross-threadgroup counters with ordered visibility) before any kernel work. | Counters gate only when an instruction starts; each instruction's reduction order stays fixed by the contract. | "No Bubbles" (Hazy Research, 2025-05-27); HazyResearch/Megakernels (Sources). |
+
+## Sources (design references; added 2026-12-13)
+
+External work the roadmap draws on. Design references only, unless marked otherwise: no code is taken without a provenance entry.
+
+| Source | License | Use | Read for |
+|---|---|---|---|
+| HazyResearch/Megakernels | MIT (its ThunderKittens submodule's license is checked separately) | Design reference only: CUDA on H100/B200, no Metal-portable code. Linked to the persistent decode megakernel idea. | The ahead-of-time instruction scheduler; per-chunk completion counters; shared-memory paging. |
+| SealKV (Dao-AILab; arXiv 2612.02036) | Apache-2.0 | Leading reference for the quantized KV cache (after Phase 7). | K4V4 at 4.41 bits per value; its sealed 16-token blocks and rotation; the costs to measure on Apple (encode per block, reconstruction in attention's inner loop). |
