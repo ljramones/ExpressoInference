@@ -513,6 +513,7 @@ public final class LlamaModel implements AutoCloseable {
         private final PrefillPrecision precision;
         private PendingQuestion pending;
         private GenerationTiming lastGeneration;
+        private Speculation.Stats lastSpeculation;
         private final long seed;
         private int forks;
 
@@ -650,7 +651,7 @@ public final class LlamaModel implements AutoCloseable {
          * The checkpoint end-of-text, end-of-message, and end-of-turn tokens always stop, and applications may supply additional stop token IDs.
          */
         public int[] generate(int[] prompt, int maxNewTokens, double temperature, long seed, int... extraStops) {
-            return generate(prompt, maxNewTokens, temperature, seed, null, extraStops);
+            return generate(prompt, maxNewTokens, temperature, seed, (LogitBias) null, extraStops);
         }
 
         /**
@@ -704,6 +705,94 @@ public final class LlamaModel implements AutoCloseable {
                 }
             }
         }
+
+        /**
+         * As {@link #generate(int[], int, double, long, int...)} with prompt-lookup speculation (Phase 4): the same tokens
+         * and the same KV, bit for bit, in fewer passes when drafts are accepted. After each drawn token, the drafter
+         * proposes up to {@code spec.maxDraft()} tokens from the generation's context (the prompt and the tokens drawn so
+         * far); one verify pass of at most 16 rows appends the pending token and the drafts and draws a token after every
+         * row, each keyed on its absolute position (C2.7), exactly as plain generation draws there. Drafts are accepted
+         * while they equal the draws; the first draw that differs (or the one after the last draft) is the next token, and
+         * the rejected drafts' KV is truncated. With no draft, a step is a plain decode step. {@link #lastSpeculation()}
+         * reports the passes, drafts and acceptances.
+         */
+        public int[] generate(int[] prompt, int maxNewTokens, double temperature, long seed, Speculation spec, int... extraStops) {
+            Objects.requireNonNull(spec, "spec");
+            synchronized (LlamaModel.this) {
+                usable();
+                if (maxNewTokens<0 || maxNewTokens>(long)capacity-sequence.tokens()-prompt.length)
+                    throw new IllegalArgumentException("Generation exceeds remaining context");
+                if (!Double.isFinite(temperature) || temperature < 0) throw new IllegalArgumentException("Invalid temperature");
+                var settings = temperature == 0 ? org.dynamisengine.nn.gpu.primitives.Sampler.Settings.greedy()
+                        : new org.dynamisengine.nn.gpu.primitives.Sampler.Settings((float) temperature, 0, 1f, seed);
+                int[] stops=extraStops.clone();
+                for(int token:stops) checkId(token);
+                Arrays.sort(stops);
+                int[] ids=prompt.clone();
+                checkRequest(ids, new int[0], capacity-sequence.tokens());
+                long start=System.nanoTime();
+                int[] tokens=new int[maxNewTokens];
+                long[] selected=new long[maxNewTokens];
+                int[] context=Arrays.copyOf(ids, ids.length+maxNewTokens);   // the drafter's view: prompt, then drawn tokens
+                int known=ids.length, passes=0, drafted=0, accepted=0;
+                int count=0;
+                try {
+                    if (maxNewTokens == 0) { appendTo(sequence, ids, new int[0], MetalGraph.BATCH); return tokens; }
+                    int pending=draw(ids, settings, null);   // drawn, not yet in KV
+                    while (true) {
+                        selected[count]=System.nanoTime();
+                        tokens[count++]=pending;
+                        context[known++]=pending;
+                        if (isEndOfGeneration(pending) || Arrays.binarySearch(stops,pending)>=0 || count==tokens.length) {
+                            appendTo(sequence, new int[]{pending}, new int[0], MetalGraph.BATCH);   // into KV, no head
+                            return Arrays.copyOf(tokens,count);
+                        }
+                        // drafts never run past the tokens still to draw or the context
+                        int limit=Math.min(tokens.length-count-1, capacity-sequence.tokens()-1);
+                        int[] drafts=spec.propose(context, known, Math.min(limit, spec.maxDraft()));
+                        if (drafts.length == 0) { pending=draw(new int[]{pending}, settings, null); continue; }
+                        int base=sequence.tokens();
+                        int[] pass=new int[1+drafts.length];
+                        pass[0]=pending;
+                        System.arraycopy(drafts, 0, pass, 1, drafts.length);
+                        int[] drawn=graph.appendAndDrawRows(sequence, pass, 0, pass.length, settings, precision.reconstructs());
+                        passes++;
+                        drafted+=drafts.length;
+                        int a=0;
+                        while (a<drafts.length && drawn[a]==drafts[a]) a++;
+                        accepted+=a;
+                        // accepted drafts are the draws at their positions: emit them, stopping where plain generation would
+                        for (int k=0;k<a;k++) {
+                            selected[count]=System.nanoTime();
+                            tokens[count++]=drafts[k];
+                            context[known++]=drafts[k];
+                            if (isEndOfGeneration(drafts[k]) || Arrays.binarySearch(stops,drafts[k])>=0 || count==tokens.length) {
+                                graph.truncate(sequence, base+1+k+1);   // pending and drafts 0..k stay in KV, as plain generation leaves them
+                                return Arrays.copyOf(tokens,count);
+                            }
+                        }
+                        graph.truncate(sequence, base+1+a);   // drop the rejected drafts' KV
+                        pending=drawn[a];
+                    }
+                } catch (RuntimeException | Error failure) {
+                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+                    try {
+                        if (sessions.size() > 1 && isolatedFailure(failure)) close();
+                        else LlamaModel.this.close();
+                    }
+                    catch (RuntimeException | Error closing) { failure.addSuppressed(closing); }
+                    throw failure;
+                } finally {
+                    long[] gaps=new long[Math.max(0,count-1)];
+                    for (int i=1;i<count;i++) gaps[i-1]=selected[i]-selected[i-1];
+                    lastGeneration=new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps);
+                    lastSpeculation=new Speculation.Stats(passes, drafted, accepted);
+                }
+            }
+        }
+
+        /** What this session's last speculative {@link #generate} did, or null before the first. */
+        public Speculation.Stats lastSpeculation() { synchronized (LlamaModel.this) { requireLive(); return lastSpeculation; } }
 
         /** Appends ids (prefill form) and draws the next token on the device from the last one's logits. */
         private int draw(int[] ids, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings, LogitBias bias) {
