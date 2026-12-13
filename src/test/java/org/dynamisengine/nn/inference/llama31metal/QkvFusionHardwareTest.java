@@ -43,11 +43,16 @@ class QkvFusionHardwareTest {
     }
 
     private static List<float[]> decodeSingle(Path file, LlamaModel.NumericMode mode) throws Exception {
-        return decodeSingle(file, mode, MetalGraph.QKV_SINGLE_PROPERTY, "qgemm.qkv.");
+        return decodeSingle(file, mode, MetalGraph.QKV_SINGLE_PROPERTY, "true", "qgemm.qkv.", 32);
     }
 
     private static List<float[]> decodeSingle(Path file, LlamaModel.NumericMode mode, String property, String label) throws Exception {
-        System.setProperty(property, "true");
+        return decodeSingle(file, mode, property, "true", label, 32);
+    }
+
+    private static List<float[]> decodeSingle(Path file, LlamaModel.NumericMode mode, String property, String value, String label,
+                                              int layers) throws Exception {
+        System.setProperty(property, value);
         try (var model = LlamaModel.open(file, 4096, mode); var s = model.session()) {
             model.profileDispatches(true);
             var out = new ArrayList<float[]>();
@@ -56,7 +61,7 @@ class QkvFusionHardwareTest {
             for (int i = 1; i < steps.length; i++) {
                 out.add(s.append(new int[] {steps[i]}, 0)[0]);
                 long single = model.lastStep().dispatches().stream().filter(d -> d.label().startsWith(label)).count();
-                assertEquals(32, single, "every layer's q|k|v in one single-row dispatch");
+                assertEquals(layers, single, layers + " layers' q|k|v in one single-row dispatch");
             }
             return out;
         } finally {
@@ -83,6 +88,18 @@ class QkvFusionHardwareTest {
             var single = decodeSingle(file, mode);
             for (int i = 0; i < plain.size(); i++) assertArrayEquals(plain.get(i), single.get(i), mode + ": decode step " + i);
             System.out.printf("single-row qkv %s: 32 of 32 layers in one dispatch; %d decode steps bit-identical to unfused%n", mode, plain.size());
+        }
+    }
+
+    /** The coverage split (2026-12-13): the single-row kernel on the 16 layers whose v is Q4_K only. */
+    @Test void singleRowQkvOnQ4vLayersIsBitIdenticalToUnfused() throws Exception {
+        var file = Path.of(System.getProperty("nnjava.test.gguf"));
+        for (var mode : LlamaModel.NumericMode.values()) {
+            var plain = decode(file, mode, false, new int[1]);
+            var single = decodeSingle(file, mode, MetalGraph.QKV_SINGLE_PROPERTY, "q4v", "qgemm.qkv.q4v", 16);
+            for (int i = 0; i < plain.size(); i++) assertArrayEquals(plain.get(i), single.get(i), mode + ": decode step " + i);
+            System.out.printf("single-row qkv (q4v layers) %s: 16 of 32 layers in one dispatch; %d decode steps bit-identical to unfused%n",
+                    mode, plain.size());
         }
     }
 
