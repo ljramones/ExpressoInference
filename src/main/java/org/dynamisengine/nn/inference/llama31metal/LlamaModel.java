@@ -65,10 +65,24 @@ public final class LlamaModel implements AutoCloseable {
     /**
      * Timing of a session's last {@link Session#generate}: from the call to the first selected token (prompt
      * processing plus selection), then between consecutive selected tokens.
+     * <p>
+     * {@code stepGpuNs[i]} is the GPU time of the step that drew token i, from the device's timestamps (-1 without them).
+     * For token 0 that is the prompt's last pass only, not the prefill passes before it. {@code stepDispatches} holds
+     * each such step's per-dispatch times while {@link LlamaModel#profileDispatches(boolean)} is on, and is empty otherwise.
      */
-    public record GenerationTiming(long timeToFirstTokenNs, long[] interTokenNs) {
-        public GenerationTiming { interTokenNs = interTokenNs.clone(); }
+    public record GenerationTiming(long timeToFirstTokenNs, long[] interTokenNs, long[] stepGpuNs,
+                                   List<List<DispatchTime>> stepDispatches) {
+        public GenerationTiming {
+            interTokenNs = interTokenNs.clone();
+            stepGpuNs = stepGpuNs.clone();
+            stepDispatches = stepDispatches.stream().map(List::copyOf).toList();
+        }
+        /** Without per-step GPU times (the record before Phase 3). */
+        public GenerationTiming(long timeToFirstTokenNs, long[] interTokenNs) {
+            this(timeToFirstTokenNs, interTokenNs, new long[0], List.of());
+        }
         @Override public long[] interTokenNs() { return interTokenNs.clone(); }
+        @Override public long[] stepGpuNs() { return stepGpuNs.clone(); }
     }
 
     private final Thread owner = Thread.currentThread();
@@ -674,10 +688,13 @@ public final class LlamaModel implements AutoCloseable {
                 long start=System.nanoTime();
                 int[] tokens=new int[maxNewTokens];
                 long[] selected=new long[maxNewTokens];
+                long[] gpu=new long[maxNewTokens];
+                var dispatches=new ArrayList<List<DispatchTime>>();
                 int count=0;
                 try {
                     if (maxNewTokens == 0) { appendTo(sequence, ids, new int[0], MetalGraph.BATCH); return tokens; }
                     int token=draw(ids, settings, bias);
+                    noteStep(gpu, dispatches, 0);
                     while (true) {
                         selected[count]=System.nanoTime();
                         tokens[count++]=token;
@@ -687,6 +704,7 @@ public final class LlamaModel implements AutoCloseable {
                             return Arrays.copyOf(tokens,count);
                         }
                         token=draw(new int[]{token}, settings, bias);
+                        noteStep(gpu, dispatches, count);
                     }
                 } catch (RuntimeException | Error failure) {
                     if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
@@ -700,9 +718,16 @@ public final class LlamaModel implements AutoCloseable {
                 } finally {
                     long[] gaps=new long[Math.max(0,count-1)];
                     for (int i=1;i<count;i++) gaps[i-1]=selected[i]-selected[i-1];
-                    lastGeneration=new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps);
+                    lastGeneration=new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps, Arrays.copyOf(gpu, count), dispatches);
                 }
             }
+        }
+
+        /** Records the GPU time (and, while profiling, the dispatch times) of the step that drew token i. */
+        private void noteStep(long[] gpu, List<List<DispatchTime>> dispatches, int i) {
+            var step = graph.lastStep();
+            gpu[i] = step.gpuNs();
+            if (!step.dispatches().isEmpty()) dispatches.add(step.dispatches());
         }
 
         /** Appends ids (prefill form) and draws the next token on the device from the last one's logits. */

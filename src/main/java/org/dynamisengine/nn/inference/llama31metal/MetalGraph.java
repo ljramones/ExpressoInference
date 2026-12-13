@@ -586,12 +586,18 @@ final class MetalGraph implements AutoCloseable {
             // the head per group); a device draw takes the last row alone.
             for (int g0 = 0; g0 < outputs.length; g0 += C24_ROWS) {
                 int g = Math.min(C24_ROWS, outputs.length - g0);
+                // Phase 3 (the maintainer, 2026-12-13): the final norm and the vocab head carry their own labels in a
+                // profile ("final-norm/norm.rms", "head/qgemm..."), apart from the layers' norms and GEMVs. Labels change
+                // no arithmetic.
+                e.label("final-norm");
                 for (int j = 0; j < g; j++) {
                     try (var row = x0.slice(2L * D * outputs[g0 + j], 2L * D); var normed = norm.slice(2L * D * j, 2L * D)) {
                         norms.encode(e, Norms.Kind.RMS, row, null, null, finalNorm, null, normed, Norms.Shape.of(1,D,epsilon));
                     }
                 }
+                e.label("head");
                 project(e, norm, head, logits, g, Epilogue.NONE, null, null,reconstruct);
+                e.label(null);
                 if (draw == null) {
                     for (int j = 0; j < g; j++) {
                         try (var row = logits.slice(4L * VOCAB * j, 4L * VOCAB)) { reads[g0 + j] = e.download(row); }
