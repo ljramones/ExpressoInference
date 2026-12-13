@@ -76,6 +76,11 @@ class PipelinedGenerateHardwareTest {
         model.pipelineGenerate(pipelined);
         assertEquals(pipelined, model.pipelinesGenerate());
         int[] tokens = s.generate(prompt, max, 0.7, seed, bias, stops);
+        if (pipelined) {
+            // every step goes ahead except the last (limit or stop) and those taking a page (rule 1: one per 64 tokens)
+            int ahead = s.stepsSubmittedAhead(), n = tokens.length;
+            assertTrue(ahead <= n && ahead >= n - 2 - n / PAGE, "steps submitted ahead: " + ahead + " of " + n);
+        }
         int length = s.position();
         int[] nextTurn = prompt(24, seed + 99);
         nextTurn[0] = 2000 + (int) (seed % 1000);
