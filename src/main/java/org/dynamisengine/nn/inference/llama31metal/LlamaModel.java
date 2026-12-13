@@ -267,6 +267,27 @@ public final class LlamaModel implements AutoCloseable {
      * its own encoder, so profiled steps run slower; the results are unchanged.
      */
     public synchronized void profileDispatches(boolean enabled) { requireOpen(); graph.profileDispatches(enabled); }
+
+    /**
+     * Phase 3 decode pipelining, on by default ({@code -Dexpresso.pipeline=false} turns it off at load): generate()
+     * submits each step before it reads the previous step's token, which the next step gathers on the device. Tokens,
+     * KV and every later logit are bit-identical either way. Set between requests.
+     */
+    public synchronized void pipelineGenerate(boolean enabled) { requireOpen(); graph.pipelineGenerate(enabled); }
+
+    /** Whether generate() pipelines its steps now. */
+    public synchronized boolean pipelinesGenerate() { requireOpen(); return graph.pipelining(); }
+
+    /** Test hook (Phase 3 pipelining): the device gather's FP16 embedding rows for {@code ids}, row t at 2 * 4096 * t. */
+    synchronized byte[] gatherEmbeddings(int[] ids) { requireOpen(); return graph.gatherEmbeddings(ids); }
+
+    /** Test hook: the FP16 embedding row the unpipelined input path uploads for {@code id} (host dequantize, then RNE). */
+    synchronized byte[] hostEmbedding(int id) {
+        requireOpen();
+        var b = java.nio.ByteBuffer.allocate(2 * 4096).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (float value : file.embedding(id)) b.putShort(Float.floatToFloat16(value));
+        return b.array();
+    }
     /** Phase 2a instrument: projection input capture (package-private; null switches it off). */
     synchronized void captureProjections(MetalGraph.ProjectionCapture capture) { requireOpen(); graph.captureProjections(capture); }
     /** Number of immutable weight matrices qualified for FP16 reconstruction (passes of 17-512 rows); 0 under PACKED. */
@@ -693,6 +714,10 @@ public final class LlamaModel implements AutoCloseable {
                 int count=0;
                 try {
                     if (maxNewTokens == 0) { appendTo(sequence, ids, new int[0], MetalGraph.BATCH); return tokens; }
+                    if (graph.pipelining()) {
+                        count = generatePipelined(ids, settings, bias, stops, tokens, selected, gpu, dispatches);
+                        return Arrays.copyOf(tokens, count);
+                    }
                     int token=draw(ids, settings, bias);
                     noteStep(gpu, dispatches, 0);
                     while (true) {
@@ -719,6 +744,65 @@ public final class LlamaModel implements AutoCloseable {
                     long[] gaps=new long[Math.max(0,count-1)];
                     for (int i=1;i<count;i++) gaps[i-1]=selected[i]-selected[i-1];
                     lastGeneration=new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps, Arrays.copyOf(gpu, count), dispatches);
+                }
+            }
+        }
+
+        /**
+         * Phase 3 decode pipelining (design note 1R; the maintainer's review rules of 2026-12-12 20:20). While step n
+         * runs, step n + 1 is already submitted: its first dispatch gathers the token step n drew on the device. The host
+         * reads token n afterwards and decides:
+         * <ul>
+         *   <li>Rule 1, growth: a step that needs a pool growth isn't submitted ahead. The pipeline drains (step n
+         *       completes), then the step is submitted the unpipelined way, whose growth sees final KV.</li>
+         *   <li>Rule 2, limits: no step is submitted beyond maxNewTokens. The last token's KV append runs unpipelined, as
+         *       before. Capacity was checked for the whole request up front, so no step passes it either.</li>
+         *   <li>Rule 3, stops: when token n stops, step n + 1 is already in flight. It appended token n at its position
+         *       with the same layer dispatches as the unpipelined final append, so its KV write stands and its drawn
+         *       token and finiteness check are discarded. Length, pages and KV bytes equal the unpipelined run.</li>
+         * </ul>
+         * Returns the number of tokens written to {@code tokens}; {@code selected}, {@code gpu} and {@code dispatches}
+         * as in the unpipelined loop.
+         */
+        private int generatePipelined(int[] ids, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings, LogitBias bias,
+                                      int[] stops, int[] tokens, long[] selected, long[] gpu, List<List<DispatchTime>> dispatches) {
+            int last=(ids.length-1)/MetalGraph.BATCH*MetalGraph.BATCH;
+            if (last>0) appendTo(sequence, Arrays.copyOf(ids,last), new int[0], MetalGraph.BATCH);
+            var current = graph.submitDraw(sequence, ids, last, ids.length-last, settings, precision.reconstructs(), bias);
+            int count = 0;
+            while (true) {
+                MetalGraph.Pending next = null;
+                try {
+                    // the step drawing token count + 1, submitted before token count is read (rules 1 and 2)
+                    if (count + 1 < tokens.length && !graph.growthPending(sequence, 1))
+                        next = graph.submitDrawFromDevice(sequence, settings, bias);
+                    var completing = current;
+                    current = null;   // completeDraw closes it, whether or not it throws
+                    int token = graph.completeDraw(completing);
+                    noteStep(gpu, dispatches, count);
+                    selected[count] = System.nanoTime();
+                    tokens[count++] = token;
+                    boolean stop = isEndOfGeneration(token) || Arrays.binarySearch(stops, token) >= 0;
+                    if (stop || count == tokens.length) {
+                        if (next != null) {   // rule 3: its KV write is the stop token's append
+                            var discarded = next;
+                            next = null;
+                            graph.discard(discarded);
+                        } else {
+                            appendTo(sequence, new int[]{token}, new int[0], MetalGraph.BATCH);   // into KV, no head
+                        }
+                        return count;
+                    }
+                    // rule 1: no step went ahead because a growth was pending; step count is complete, so grow now
+                    current = next != null ? next : graph.submitDraw(sequence, new int[]{token}, 0, 1, settings, precision.reconstructs(), bias);
+                    next = null;
+                } catch (RuntimeException | Error failure) {
+                    // a step still in flight completes before the failure propagates (and the session is closed)
+                    for (var pending : new MetalGraph.Pending[] {current, next}) {
+                        if (pending == null) continue;
+                        try { graph.discard(pending); } catch (RuntimeException | Error ignored) { failure.addSuppressed(ignored); }
+                    }
+                    throw failure;
                 }
             }
         }

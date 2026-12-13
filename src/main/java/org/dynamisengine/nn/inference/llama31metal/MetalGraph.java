@@ -93,6 +93,16 @@ final class MetalGraph implements AutoCloseable {
     private GemmF16 dense;
     private boolean profileDispatches;
     private LlamaModel.StepTiming lastStep;
+    /**
+     * Phase 3 decode pipelining (design note 1R, the maintainer's review 2026-12-12 20:20): generate() submits step n + 1
+     * before it reads step n's token, and step n + 1's first dispatch gathers the embedding of the token step n drew on
+     * the device. The gather dequantizes the packed token_embd exactly as {@code Gguf.embedding} and rounds to FP16 as the
+     * host does (checked byte for byte for every token id). On unless {@code -Dexpresso.pipeline=false}.
+     */
+    private boolean pipelineGenerate = !"false".equals(System.getProperty("expresso.pipeline"));
+    private Embedding embedding;
+    private Embedding.Table embedTable;
+    private GpuBuffer embedBuffer;
     private int highWaterPages;
     private final int maxPages;
     private final List<LlamaModel.KvGrowth> growths = new ArrayList<>();
@@ -268,6 +278,7 @@ final class MetalGraph implements AutoCloseable {
         heads=activation(D); attnOutput=activation(D); tokenOutput=activation(D); mid=activation(D);
         up=activation(F); gate=activation(F);
         if (decodeAttention != null) decodePartials = buffer(decodeAttention.partialsBytes(H, C24_ROWS, HD));
+        if (pipelineGenerate) embeddingTable();
     }
 
     /** C2.4 decode attention unless {@value #ATTENTION_PROPERTY} is f16 (null), or the device lacks it by default. */
@@ -544,7 +555,100 @@ final class MetalGraph implements AutoCloseable {
     }
 
     private Outcome run(List<Input> inputs, int[] outputs, boolean reconstruct, Sampler.Settings draw, LogitBias bias) {
+        try (var pending = submit(inputs, false, outputs, reconstruct, draw, bias)) { return complete(pending, true); }
+    }
+
+    /** Whether generate() pipelines its steps (Phase 3): on by default, off while capturing projections. */
+    boolean pipelining() { return pipelineGenerate && capture == null; }
+
+    /** Turns decode pipelining on or off between requests; turning it on uploads the packed embedding table once. */
+    void pipelineGenerate(boolean on) {
+        pipelineGenerate = on;
+        if (on) embeddingTable();
+    }
+
+    private void embeddingTable() {
+        if (embedBuffer != null) return;
+        var packed = file.matrix("token_embd.weight");
+        if (packed.matrix().rows() != VOCAB || packed.matrix().cols() != D) throw new IllegalArgumentException("token_embd shape");
+        embedTable = Embedding.Table.quantized(packed.matrix());
+        embedBuffer = upload(packed.bytes());
+        embedding = Embedding.create(device, Precision.FP16);
+    }
+
+    /** One submitted step awaiting {@link #complete}: its encoder, submission and readbacks stay open until then. */
+    final class Pending implements AutoCloseable {
+        private final GpuCommandEncoder encoder;
+        private final GpuSubmission submission;
+        private final GpuReadback[] reads;
+        private final GpuReadback drawn, finiteRead;
+        private final LogitBias bias;
+        private final boolean uploadBias, profiled;
+        private final int count, outputs;
+        private final long started;
+
+        private Pending(GpuCommandEncoder encoder, GpuSubmission submission, GpuReadback[] reads, GpuReadback drawn, GpuReadback finiteRead,
+                        LogitBias bias, boolean uploadBias, boolean profiled, int count, int outputs, long started) {
+            this.encoder = encoder; this.submission = submission; this.reads = reads; this.drawn = drawn; this.finiteRead = finiteRead;
+            this.bias = bias; this.uploadBias = uploadBias; this.profiled = profiled; this.count = count; this.outputs = outputs;
+            this.started = started;
+        }
+
+        @Override public void close() {
+            try { submission.close(); } finally { encoder.close(); }
+        }
+    }
+
+    /** Pipelined generate(): submits a draw over the given rows (host ids); complete it with {@link #completeDraw}. */
+    Pending submitDraw(PagedKvCache.Sequence seq, int[] ids, int offset, int count, Sampler.Settings settings, boolean reconstruct, LogitBias bias) {
+        return submit(List.of(new Input(seq, ids, offset, count)), false, new int[] {count - 1}, reconstruct, settings, bias);
+    }
+
+    /**
+     * Pipelined generate(): submits a one-row draw whose input is the token the previously submitted step drew, gathered
+     * on the device; the host need not know it yet. The caller ensures no growth is pending ({@link #growthPending}).
+     */
+    Pending submitDrawFromDevice(PagedKvCache.Sequence seq, Sampler.Settings settings, LogitBias bias) {
+        return submit(List.of(new Input(seq, null, 0, 1)), true, new int[] {0}, false, settings, bias);
+    }
+
+    /** Awaits a submitted draw and returns its token (and sets {@link #lastStep}). */
+    int completeDraw(Pending pending) {
+        try (pending) { return complete(pending, true).token(); }
+    }
+
+    /**
+     * Awaits a draw submitted past a stop and discards its token and its finiteness check: only its KV write stands,
+     * which equals the unpipelined final append of the stop token (the same layer dispatches on the same input).
+     */
+    void discard(Pending pending) {
+        try (pending) { complete(pending, false); }
+    }
+
+    /** Whether {@code rows} more positions of {@code seq} need a pool growth (1R rule 1: drain the pipeline first). */
+    boolean growthPending(PagedKvCache.Sequence seq, int rows) {
+        return cache.pagesNeeded(seq, rows) > cache.stats().free();
+    }
+
+    /** Test hook: the gather's FP16 rows for {@code ids}, as bytes (row t at 2 * D * t). */
+    byte[] gatherEmbeddings(int[] ids) {
+        embeddingTable();
+        var bytes = ByteBuffer.allocate(4 * ids.length).order(ByteOrder.LITTLE_ENDIAN);
+        for (int id : ids) bytes.putInt(id);
+        try (var tokens = device.allocate(new BufferDescriptor(4L * ids.length, EnumSet.of(BufferUsage.STORAGE, BufferUsage.TRANSFER_DESTINATION), Placement.PRIVATE));
+             var rows = device.allocate(new BufferDescriptor(2L * D * ids.length, EnumSet.of(BufferUsage.STORAGE, BufferUsage.TRANSFER_SOURCE), Placement.PRIVATE));
+             var e = device.encoder()) {
+            e.upload(tokens, bytes.array());
+            embedding.encode(e, tokens, ids.length, embedTable, embedBuffer, rows, D);
+            var read = e.download(rows);
+            try (var s = device.queue().submit(e)) { await(s); return read.bytes(); }
+        }
+    }
+
+    private Pending submit(List<Input> inputs, boolean deviceToken, int[] outputs, boolean reconstruct, Sampler.Settings draw, LogitBias bias) {
         if (bias != null && draw == null) throw new IllegalArgumentException("A logit bias applies to a device draw");
+        if (deviceToken && (inputs.size() != 1 || inputs.getFirst().count() != 1 || embedBuffer == null))
+            throw new IllegalStateException("a device-token step is one row, with the embedding table uploaded");
         long started = System.nanoTime();
         int count = 0;
         var segments = new ArrayList<Rows>(inputs.size());
@@ -555,24 +659,34 @@ final class MetalGraph implements AutoCloseable {
         }
         if (count == 0 || count > BATCH) throw new IllegalArgumentException("Invalid packed row count");
         growFor(segments);
-        var input = ByteBuffer.allocate(2 * D * count).order(ByteOrder.LITTLE_ENDIAN);
+        var input = deviceToken ? null : ByteBuffer.allocate(2 * D * count).order(ByteOrder.LITTLE_ENDIAN);
         var pos = ByteBuffer.allocate(4 * count).order(ByteOrder.LITTLE_ENDIAN);
         for (var segment : inputs) {
             for (int i = 0; i < segment.count(); i++) {
-                for (float value : file.embedding(segment.ids()[segment.offset() + i])) {
-                    input.putShort(Float.floatToFloat16(value));
+                if (!deviceToken) {
+                    for (float value : file.embedding(segment.ids()[segment.offset() + i])) {
+                        input.putShort(Float.floatToFloat16(value));
+                    }
                 }
                 pos.putInt(segment.sequence().tokens()+i);
             }
         }
-        var result = new float[draw == null ? outputs.length : 0][];
-        int drawnToken = -1;
         captured.clear();
-        try (var e = device.encoder()) {
+        var e = device.encoder();
+        boolean submitted = false;
+        try {
             boolean profiled = profileDispatches;
             if (profiled) e.profile();
-            try (var dst = x0.slice(0, input.capacity()); var p = positions.slice(0, pos.capacity())) {
-                e.upload(dst, input.array()).upload(p, pos.array());
+            if (deviceToken) {
+                // The previous step's sampler wrote its token at token[0]; the queue runs steps in order.
+                e.label("embed");
+                embedding.encode(e, token, 1, embedTable, embedBuffer, x0, D);
+                e.label(null);
+                try (var p = positions.slice(0, pos.capacity())) { e.upload(p, pos.array()); }
+            } else {
+                try (var dst = x0.slice(0, input.capacity()); var p = positions.slice(0, pos.capacity())) {
+                    e.upload(dst, input.array()).upload(p, pos.array());
+                }
             }
             for (var segment : segments) cache.reserve(e, segment.sequence(), segment.count());
             var kv = cache.stats();
@@ -617,24 +731,32 @@ final class MetalGraph implements AutoCloseable {
                     try (var t = token.slice(0, 4)) { drawn = e.download(t); }
                 }
             }
-            try (var submission = device.queue().submit(e)) {
-                await(submission);
-                for (var c : captured) capture.accept(c.weight(), c.row().bytes());
-                for (int j=0; j<reads.length; j++) {
-                    result[j] = new float[VOCAB];
-                    ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
-                }
-                if (finiteRead != null && !finite(finiteRead))
-                    throw new IllegalStateException("Non-finite logits at a biased draw: C2.7's bias order holds only for finite logits");
-                if (uploadBias) loadedBias = bias;
-                if (drawn != null) drawnToken = ByteBuffer.wrap(drawn.bytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
-                long gpuNs = submission.gpuTime().map(Duration::toNanos).orElse(-1L);
-                var dispatches = profiled ? submission.dispatchTimings().stream()
-                        .map(d -> new LlamaModel.DispatchTime(d.label() == null ? "" : d.label(), d.time().toNanos())).toList()
-                        : List.<LlamaModel.DispatchTime>of();
-                lastStep = new LlamaModel.StepTiming(count, outputs.length, System.nanoTime() - started, gpuNs, dispatches);
-            }
+            var submission = device.queue().submit(e);
+            submitted = true;
+            return new Pending(e, submission, reads, drawn, finiteRead, bias, uploadBias, profiled, count, outputs.length, started);
+        } finally {
+            if (!submitted) e.close();
         }
+    }
+
+    /** Awaits a submitted step and reads its results back; {@code check} false skips the finiteness check (a discard). */
+    private Outcome complete(Pending p, boolean check) {
+        await(p.submission);
+        for (var c : captured) capture.accept(c.weight(), c.row().bytes());
+        var result = new float[p.reads.length][];
+        for (int j=0; j<p.reads.length; j++) {
+            result[j] = new float[VOCAB];
+            ByteBuffer.wrap(p.reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
+        }
+        if (check && p.finiteRead != null && !finite(p.finiteRead))
+            throw new IllegalStateException("Non-finite logits at a biased draw: C2.7's bias order holds only for finite logits");
+        if (p.uploadBias) loadedBias = p.bias;
+        int drawnToken = p.drawn != null ? ByteBuffer.wrap(p.drawn.bytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(0) : -1;
+        long gpuNs = p.submission.gpuTime().map(Duration::toNanos).orElse(-1L);
+        var dispatches = p.profiled ? p.submission.dispatchTimings().stream()
+                .map(d -> new LlamaModel.DispatchTime(d.label() == null ? "" : d.label(), d.time().toNanos())).toList()
+                : List.<LlamaModel.DispatchTime>of();
+        lastStep = new LlamaModel.StepTiming(p.count, p.outputs, System.nanoTime() - p.started, gpuNs, dispatches);
         return new Outcome(result, drawnToken);
     }
     @Override public void close() {
@@ -643,6 +765,7 @@ final class MetalGraph implements AutoCloseable {
         if (decodeAttention != null) decodeAttention.close();
         if (prefillAttention != null) prefillAttention.close();
         sampler.close();
+        if (embedding != null) embedding.close();
         cache.close(); attention.close(); quant.close(); skinny.close(); headGemm.close(); headSkinny.close(); elementwise.close(); reduce.close(); cast.close(); rope.close(); norms.close();
         for (var b:buffers.reversed()) b.close();
     }
