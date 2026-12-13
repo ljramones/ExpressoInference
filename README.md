@@ -25,6 +25,16 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 *Now: 0.2.0 as published, decode through `generate()`, medians of 5 runs on the 32K protocol (2026-12-12). At 32K, decode has flipped between two states from run to run (about 40 and 42.4 tok/s); Phase 2b's diagnostics look for the cause.*
 
+**Decode on a common basis.** % of floor = tok/s ÷ (498.7 GB/s ÷ bytes streamed per token: weights plus KV at the mean decode position). The target is 85% of our own floor, which normalizes for format.
+
+| Engine | Model file (SHA-256) | Format | Bytes / token 4K / 32K | Decode tok/s 4K / 32K | % of floor 4K / 32K |
+|---|---|---|---|---:|---:|
+| ExpressoInference 0.2.0, `generate()` | Llama 3.1 8B Instruct `667b0c19…` | Q4_K_M | 5.16 / 8.92 GB | 64.8 / 41.4 | 67.1% / 74.0% |
+| llama.cpp b12977 | Llama 3.1 8B Instruct `667b0c19…` | Q4_K_M | 5.16 / 8.92 GB | 78.4 / 47.3 | 81.2% / 84.6% |
+| MLX 0.32.5 | mlx-community Llama 3.1 8B Instruct 4-bit `08eff50f…` | MLX 4-bit (g64) | 4.77 / 8.53 GB | 88.9 / 49.8 | 85.0% / 85.1% |
+
+*MLX runs its own 4-bit format, which streams about 8.6% fewer bytes per token, so its raw tok/s isn't like for like with the Q4_K_M rows; % of floor is. llama.cpp and MLX are Phase 1's record (2026-12-09); ExpressoInference is the 2a gate campaign (2026-12-12).*
+
 | Phase | What | Status | Date |
 |---|---|---|---|
 | 1 | Baseline and benchmarks | Done | 2026-12-09 |
