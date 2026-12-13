@@ -34,13 +34,15 @@ class KvAdmissionHardwareTest {
         var file = Path.of(System.getProperty("nnjava.test.gguf"));
         var precision = LlamaModel.PrefillPrecision.FP16_RECONSTRUCTION;
         int ceilingPages = Math.toIntExact(CEILING / MetalGraph.PAGE_BYTES);
-        int[] prefix = prompt(300, 9), tail = Arrays.copyOfRange(prompt(17, 10), 1, 17), tail2 = Arrays.copyOfRange(prompt(17, 11), 1, 17);
+        int[] prefix = prompt(300, 9), tail = Arrays.copyOfRange(prompt(17, 10), 1, 17);
         int[] all = IntStream.range(0, 16).toArray();
+        int[] tail64 = Arrays.copyOfRange(prompt(65, 12), 1, 65), tail3 = Arrays.copyOfRange(prompt(17, 13), 1, 17);
+        int[] all64 = IntStream.range(0, 64).toArray();
         try (var model = LlamaModel.openGrowing(file, 32768, 256, CEILING, LlamaModel.NumericMode.DEFAULT)) {
             assertEquals(4, model.kvUsage().poolPages(), "an idle engine holds only its initial pools");
 
             // admitted pages change no bit
-            float[][] plain, plainTail2;
+            float[][] plain, plain64, plainMore;
             float[] plainLast;
             try (var u = model.openSession(precision)) {
                 plainLast = u.append(prefix, 299)[0];
@@ -48,7 +50,12 @@ class KvAdmissionHardwareTest {
             }
             try (var u = model.openSession(precision)) {
                 u.append(prefix);
-                plainTail2 = u.append(tail2, all);
+                plain64 = u.append(tail64, all64);
+            }
+            try (var u = model.openSession(precision)) {
+                u.append(prefix);
+                u.append(tail, all);
+                plainMore = u.append(tail3, all);
             }
             try (var s = model.openSession(precision)) {
                 s.admit(1000);
@@ -60,9 +67,13 @@ class KvAdmissionHardwareTest {
                 try (var f = base.fork(precision)) {
                     float[][] forked = f.append(tail, all);   // copy-on-write of the shared partial page
                     for (int i = 0; i < 16; i++) assertArrayEquals(plain[i], forked[i], "fork after admission, row " + i);
+                    // the parent writes 64 rows: through its partial page into its admitted pages, while the fork lives
+                    float[][] parent = base.append(tail64, all64);
+                    for (int i = 0; i < 64; i++) assertArrayEquals(plain64[i], parent[i], "parent into its admitted pages, row " + i);
+                    // the fork never held those pages as data: its next rows are an unforked session's
+                    float[][] more = f.append(tail3, all);
+                    for (int i = 0; i < 16; i++) assertArrayEquals(plainMore[i], more[i], "fork after the parent wrote its admitted pages, row " + i);
                 }
-                float[][] own = base.append(tail2, all);       // the parent's partial page is still its own
-                for (int i = 0; i < 16; i++) assertArrayEquals(plainTail2[i], own[i], "parent after the fork wrote, row " + i);
             }
 
             var sessions = new ArrayList<LlamaModel.Session>();
