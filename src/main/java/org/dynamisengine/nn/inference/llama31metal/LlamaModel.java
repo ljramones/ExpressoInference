@@ -60,6 +60,8 @@ public final class LlamaModel implements AutoCloseable {
     }
     /** KV pages shared by all sessions: tokens per page, pages in the pool, pages in use now and the most ever in use. */
     public record KvUsage(int pageTokens, int poolPages, int usedPages, int highWaterPages) {}
+    /** One KV pool growth (amendment C): pages before and after, and the time the step waited for it. */
+    public record KvGrowth(int fromPages, int toPages, long pauseNs) {}
     /**
      * Timing of a session's last {@link Session#generate}: from the call to the first selected token (prompt
      * processing plus selection), then between consecutive selected tokens.
@@ -72,6 +74,8 @@ public final class LlamaModel implements AutoCloseable {
     private final Thread owner = Thread.currentThread();
     private final Gguf file;
     private final GpuDevice device;
+    /** Non-null with -Dexpresso.countAllocations=true (Phase 2b's zero-allocation gate). */
+    AllocationCounter allocations;
     private final MetalGraph graph;
     private final int capacity;
     private final LoadTimes times;
@@ -121,7 +125,33 @@ public final class LlamaModel implements AutoCloseable {
         return open(gguf, capacity, mode == NumericMode.FAST_EXACT ? PrefillPrecision.PACKED : precision, mode);
     }
 
+    /**
+     * Opens with KV pools that start with pages for {@code initialTokens} and grow geometrically up to {@code capacity}
+     * (Phase 2b, amendment C): for requests whose maximum length isn't known. {@link #open(Path, int, NumericMode)}
+     * reserves the whole capacity up front instead. Each growth pauses the step that triggers it ({@link #kvGrowths()}).
+     */
+    public static LlamaModel openGrowing(Path gguf, int capacity, int initialTokens, NumericMode mode) throws IOException {
+        return openGrowing(gguf, capacity, initialTokens, Long.MAX_VALUE, mode);
+    }
+
+    /**
+     * As {@link #openGrowing(Path, int, int, NumericMode)}, with every session's KV together held under {@code kvCeilingBytes}
+     * (Phase 2b): growth stops there, and {@link Session#admit} and passes that would need more refuse with
+     * {@link KvCapacityException}. {@code capacity} still bounds one sequence's positions.
+     */
+    public static LlamaModel openGrowing(Path gguf, int capacity, int initialTokens, long kvCeilingBytes, NumericMode mode) throws IOException {
+        Objects.requireNonNull(mode);
+        return open(gguf, capacity, initialTokens, kvCeilingBytes, mode == NumericMode.FAST_EXACT ? PrefillPrecision.PACKED : PrefillPrecision.FP16_RECONSTRUCTION, mode);
+    }
+
+    /** The KV growths so far, oldest first. */
+    public synchronized List<KvGrowth> kvGrowths() { requireOpen(); return graph.growths(); }
+
     private static LlamaModel open(Path gguf, int capacity, PrefillPrecision precision, NumericMode mode) throws IOException {
+        return open(gguf, capacity, capacity, Long.MAX_VALUE, precision, mode);
+    }
+
+    private static LlamaModel open(Path gguf, int capacity, int initialTokens, long kvCeilingBytes, PrefillPrecision precision, NumericMode mode) throws IOException {
         Objects.requireNonNull(precision);
         long start = System.nanoTime();
         var file = Gguf.open(gguf);
@@ -133,15 +163,19 @@ public final class LlamaModel implements AutoCloseable {
                     .flatMap(provider -> provider.adapters().stream()).filter(a -> a.name().equals("Apple M4 Max"))
                     .findFirst().orElseThrow(() -> new UnsupportedOperationException("This adapter requires native Apple M4 Max Metal"));
             device = adapter.open();
+            var counter = AllocationCounter.enabled() ? new AllocationCounter() : null;
+            if (counter != null) device = counter.wrap(device);
             boolean allow = precision.reconstructs();
             var opened = device;
             // fast exact: every kernel is created in the reproducible scope (KitOptions), which fixes its order
             var graph = mode == NumericMode.FAST_EXACT
-                    ? new org.dynamisengine.gpu.api.compute.kit.KitOptions(true, false).call(() -> new MetalGraph(opened, file, capacity, false, true))
-                    : new MetalGraph(device, file, capacity, allow, false);
+                    ? new org.dynamisengine.gpu.api.compute.kit.KitOptions(true, false).call(() -> new MetalGraph(opened, file, capacity, initialTokens, kvCeilingBytes, false, true))
+                    : new MetalGraph(device, file, capacity, initialTokens, kvCeilingBytes, allow, false);
             graph.prefillReconstruction(allow);
             var times = new LoadTimes(System.nanoTime()-start, openNs, graph.repackNs(), graph.uploadNs(), graph.rangeNs());
-            return new LlamaModel(file, device, graph, capacity, times, precision);
+            var model = new LlamaModel(file, device, graph, capacity, times, precision);
+            model.allocations = counter;
+            return model;
         } catch (RuntimeException | Error failure) {
             try {
                 if (device != null) device.close();
@@ -244,11 +278,33 @@ public final class LlamaModel implements AutoCloseable {
         return openSession(loadPrecision);
     }
 
-    /** Opt in to an independent session sharing this model's page pool and owner thread. */
+    /** Opt in to an independent session sharing this model's page pool and owner thread, with the default seed 0. */
     public synchronized Session openSession(PrefillPrecision precision) {
+        return openSession(precision, DEFAULT_SEED);
+    }
+
+    /**
+     * Opt in to an independent session with its own default seed: {@link Session#generate(int[], int, double)} draws
+     * with it, and its forks derive theirs from it (Phase 2b, restated 2026-12-11).
+     */
+    public synchronized Session openSession(PrefillPrecision precision, long seed) {
         requireOpen();
         checkPrecision(precision);
-        return register(graph.sequence(), precision);
+        return register(graph.sequence(), precision, seed);
+    }
+
+    /** A root session's default seed unless one is given. */
+    public static final long DEFAULT_SEED = 0;
+
+    /**
+     * The default seed of a session's n-th fork (n from 1): SplitMix64's finalizer of {@code parent + n * 0x9E3779B97F4A7C15}.
+     * Forks without explicit seeds draw differently; the same parent seed and fork number give the same seed.
+     */
+    static long forkSeed(long parent, int fork) {
+        long z = parent + fork * 0x9E3779B97F4A7C15L;
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
     }
 
     private void checkPrecision(PrefillPrecision precision) {
@@ -258,8 +314,8 @@ public final class LlamaModel implements AutoCloseable {
         }
     }
 
-    private Session register(PagedKvCache.Sequence seq, PrefillPrecision precision) {
-        Session session = new Session(seq, precision);
+    private Session register(PagedKvCache.Sequence seq, PrefillPrecision precision, long seed) {
+        Session session = new Session(seq, precision, seed);
         sessions.add(session);
         return session;
     }
@@ -295,6 +351,7 @@ public final class LlamaModel implements AutoCloseable {
             }
             if (!pack.isEmpty()) ingestGroup(pack);
         } catch (RuntimeException | Error failure) {
+            if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
             try {
                 if (isolatedFailure(failure)) {
                     for (var q : inputs) q.close();
@@ -358,6 +415,7 @@ public final class LlamaModel implements AutoCloseable {
                     state = QuestionState.COMPLETE;
                     return result;
                 } catch (RuntimeException | Error failure) {
+                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
                     try {
                         if (isolatedFailure(failure)) close();
                         else LlamaModel.this.close();
@@ -455,18 +513,42 @@ public final class LlamaModel implements AutoCloseable {
         private final PrefillPrecision precision;
         private PendingQuestion pending;
         private GenerationTiming lastGeneration;
+        private final long seed;
+        private int forks;
 
-        private Session(PagedKvCache.Sequence sequence, PrefillPrecision precision) {
+        private Session(PagedKvCache.Sequence sequence, PrefillPrecision precision, long seed) {
             this.sequence = sequence;
             this.precision = precision;
+            this.seed = seed;
         }
 
-        /** Fork the committed prefix. The cache copies a shared partial page on its first write. */
+        /**
+         * Admission (Phase 2b): reserves the KV pages for {@code tokens} more positions of this session without running
+         * anything, so the later appends up to that length can't run out of KV. Growth happens here if needed. Throws
+         * {@link KvCapacityException}, with nothing changed, when the pages don't fit under the model's KV ceiling.
+         */
+        public void admit(int tokens) {
+            synchronized (LlamaModel.this) {
+                usable();
+                if (tokens < 0 || tokens > (long) capacity - sequence.tokens())
+                    throw new IllegalArgumentException("Admission exceeds the remaining context: " + tokens);
+                graph.admit(sequence, tokens);
+            }
+        }
+
+        /** This session's default seed: {@link #generate(int[], int, double)} draws with it. */
+        public long seed() { return seed; }
+
+        /**
+         * Fork the committed prefix. The cache copies a shared partial page on its first write. The fork's default seed
+         * is derived from this session's and the fork's number ({@link LlamaModel#forkSeed}), so forks that don't pass a
+         * seed draw differently, and replaying the same forks in the same order reproduces them.
+         */
         public Session fork(PrefillPrecision precision) {
             synchronized (LlamaModel.this) {
                 usable();
                 checkPrecision(precision);
-                return register(graph.fork(sequence), precision);
+                return register(graph.fork(sequence), precision, forkSeed(seed, ++forks));
             }
         }
 
@@ -528,6 +610,7 @@ public final class LlamaModel implements AutoCloseable {
                 try {
                     return appendTo(sequence, ids, rows, form == AppendForm.DECODE ? MetalGraph.C24_ROWS : MetalGraph.BATCH);
                 } catch (RuntimeException | Error failure) {
+                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
                     // A failed command can leave the GPU or reserved KV pages partially advanced.
                     try {
                         if (sessions.size() > 1 && isolatedFailure(failure)) close();
@@ -554,6 +637,11 @@ public final class LlamaModel implements AutoCloseable {
             return outputs;
         }
 
+        /** {@link #generate(int[], int, double, long, int...)} with this session's default seed ({@link #seed()}). */
+        public int[] generate(int[] prompt, int maxNewTokens, double temperature) {
+            return generate(prompt, maxNewTokens, temperature, seed);
+        }
+
         /**
          * Append the prompt and generate up to maxNewTokens, including a sampled EOS in the returned IDs and KV.
          * Tokens are drawn on the device (contract v2, C2.7): a zero temperature is greedy; a positive one draws by
@@ -562,6 +650,15 @@ public final class LlamaModel implements AutoCloseable {
          * The checkpoint end-of-text, end-of-message, and end-of-turn tokens always stop, and applications may supply additional stop token IDs.
          */
         public int[] generate(int[] prompt, int maxNewTokens, double temperature, long seed, int... extraStops) {
+            return generate(prompt, maxNewTokens, temperature, seed, null, extraStops);
+        }
+
+        /**
+         * As {@link #generate(int[], int, double, long, int...)}, with a device logit bias and mask applied at every draw
+         * (Phase 2b, contract v2 C2.7; see {@link LogitBias}). Null draws from the logits unchanged. A step whose logits
+         * are not finite throws: the bias's bits equal C2.7's order only for finite logits.
+         */
+        public int[] generate(int[] prompt, int maxNewTokens, double temperature, long seed, LogitBias bias, int... extraStops) {
             synchronized (LlamaModel.this) {
                 usable();
                 if (maxNewTokens<0 || maxNewTokens>(long)capacity-sequence.tokens()-prompt.length)
@@ -580,7 +677,7 @@ public final class LlamaModel implements AutoCloseable {
                 int count=0;
                 try {
                     if (maxNewTokens == 0) { appendTo(sequence, ids, new int[0], MetalGraph.BATCH); return tokens; }
-                    int token=draw(ids, settings);
+                    int token=draw(ids, settings, bias);
                     while (true) {
                         selected[count]=System.nanoTime();
                         tokens[count++]=token;
@@ -589,9 +686,10 @@ public final class LlamaModel implements AutoCloseable {
                             appendTo(sequence, new int[]{token}, new int[0], MetalGraph.BATCH);   // into KV, no head
                             return Arrays.copyOf(tokens,count);
                         }
-                        token=draw(new int[]{token}, settings);
+                        token=draw(new int[]{token}, settings, bias);
                     }
                 } catch (RuntimeException | Error failure) {
+                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
                     // As append: a failed command can leave the GPU or reserved KV pages partially advanced.
                     try {
                         if (sessions.size() > 1 && isolatedFailure(failure)) close();
@@ -608,10 +706,10 @@ public final class LlamaModel implements AutoCloseable {
         }
 
         /** Appends ids (prefill form) and draws the next token on the device from the last one's logits. */
-        private int draw(int[] ids, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings) {
+        private int draw(int[] ids, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings, LogitBias bias) {
             int last=(ids.length-1)/MetalGraph.BATCH*MetalGraph.BATCH;
             if (last>0) appendTo(sequence, Arrays.copyOf(ids,last), new int[0], MetalGraph.BATCH);
-            return graph.appendAndDraw(sequence, ids, last, ids.length-last, settings, precision.reconstructs());
+            return graph.appendAndDraw(sequence, ids, last, ids.length-last, settings, precision.reconstructs(), bias);
         }
 
         @Override public void close() {

@@ -55,6 +55,16 @@ final class MetalGraph implements AutoCloseable {
     private final Cast cast;
     private final QuantizedGemm quant, headGemm;
     /**
+     * Phase 2b multi-row vocab head: passes of 2-{@value #C24_ROWS} output rows read the head once through C2.1 SKINNY,
+     * each row in the 1-row head's order (the default profile runs TILED from 14 rows for the wide Q6_K head).
+     */
+    private final QuantizedGemm headSkinny;
+    /** Phase 2b logit bias and masks (C2.7): fl(l + b) before the sampler, after a finiteness check of l. */
+    private final org.dynamisengine.gpu.kernels.Elementwise elementwise;
+    private final org.dynamisengine.gpu.kernels.Reduce reduce;
+    private final GpuBuffer logitBias, biased, finiteScratch, finiteSum;
+    private LogitBias loadedBias;
+    /**
      * C2.2: every pass of at most {@value #C24_ROWS} rows runs C2.1 SKINNY. The device profile's own crossover runs TILED from
      * 14 rows for wide Q6_K weights (ffn_down), which changes those rows' bits; this pins SKINNY for them.
      */
@@ -84,6 +94,42 @@ final class MetalGraph implements AutoCloseable {
     private boolean profileDispatches;
     private LlamaModel.StepTiming lastStep;
     private int highWaterPages;
+    private final int maxPages;
+    private final List<LlamaModel.KvGrowth> growths = new ArrayList<>();
+
+    /**
+     * Amendment C: before a pass reserves, grows every layer's pools (DynamisMLKernels' realloc-and-copy, one pool at a
+     * time) when the pass needs more pages than are free: to twice the pages, or more if the pass needs it, capped at
+     * the capacity. Prior steps are complete (every pass awaits its submission), so the copies see final KV.
+     */
+    private void growFor(List<Rows> segments) {
+        int need = 0;
+        for (var segment : segments) need = Math.addExact(need, cache.pagesNeeded(segment.sequence(), segment.count()));
+        growFor(need);
+    }
+
+    /**
+     * Admission (Phase 2b): the pages for {@code tokens} more positions of {@code seq}, without writing KV, growing the
+     * pools if needed; {@link KvCapacityException} before any change when they don't fit under the ceiling.
+     */
+    void admit(PagedKvCache.Sequence seq, int tokens) {
+        int need = cache.pagesNeeded(seq, tokens);
+        growFor(need);
+        cache.admit(seq, tokens);
+    }
+
+    private void growFor(int need) {
+        var stats = cache.stats();
+        int pages = stats.pages(), used = pages - stats.free();
+        if (used + need > maxPages) throw new KvCapacityException(need, maxPages - used, maxPages, PAGE_BYTES);
+        if (need <= stats.free()) return;
+        int target = Math.min(maxPages, Math.max(2 * pages, used + need));
+        if (target <= pages) return;   // at the ceiling: reserve reports the shortage
+        var pause = cache.grow(target);
+        growths.add(new LlamaModel.KvGrowth(pages, target, pause.toNanos()));
+    }
+
+    List<LlamaModel.KvGrowth> growths() { return List.copyOf(growths); }
 
     /** Set between requests on this single-owner synchronous session. Zero signals exact fallback. */
     public int prefillReconstruction(boolean requested) {
@@ -140,6 +186,26 @@ final class MetalGraph implements AutoCloseable {
 
     /** Open with an externally owned device; device closure also cleans up a partially loaded model. */
     MetalGraph(GpuDevice device, Gguf file, int capacity, boolean allowReconstruction, boolean fastExact) {
+        this(device, file, capacity, capacity, allowReconstruction, fastExact);
+    }
+
+    /**
+     * {@code capacity} is the most tokens the model may hold (the RoPE table and the KV pools' ceiling); the pools start
+     * with pages for {@code initialTokens} and grow geometrically (amendment C, Phase 2b) when a pass needs more pages
+     * than are free. {@code initialTokens == capacity} reserves up front, as when the maximum length is known.
+     */
+    MetalGraph(GpuDevice device, Gguf file, int capacity, int initialTokens, boolean allowReconstruction, boolean fastExact) {
+        this(device, file, capacity, initialTokens, Long.MAX_VALUE, allowReconstruction, fastExact);
+    }
+
+    /** Bytes of one KV page across every layer: K and V, FP16. */
+    static final long PAGE_BYTES = 32L * 2 * KV * PAGE * HD * 2;
+
+    /**
+     * As above, with the pools' ceiling in bytes (Phase 2b): growth stops at {@code ceilingBytes / PAGE_BYTES} pages
+     * (or the capacity's pages when that is less), and {@link #admit} refuses beyond it with {@link KvCapacityException}.
+     */
+    MetalGraph(GpuDevice device, Gguf file, int capacity, int initialTokens, long ceilingBytes, boolean allowReconstruction, boolean fastExact) {
         this.device = device;
         this.file = file;
         this.fastExact = fastExact;
@@ -156,13 +222,19 @@ final class MetalGraph implements AutoCloseable {
         cast = Cast.create(device);
         quant = QuantizedGemm.createForFixedDispatches(device, GemmF16.Input.FP16, Precision.FP16);
         headGemm = QuantizedGemm.create(device, GemmF16.Input.FP16, Precision.FP32);
+        headSkinny = QuantizedGemm.create(device, QuantizedGemm.Algorithm.SKINNY, GemmF16.Input.FP16, Precision.FP32);
+        elementwise = org.dynamisengine.gpu.kernels.Elementwise.create(device);
+        reduce = org.dynamisengine.gpu.kernels.Reduce.create(device);
         skinny = QuantizedGemm.create(device, QuantizedGemm.Algorithm.SKINNY, GemmF16.Input.FP16, Precision.FP16);
         attention = AttentionF16.create(device, Precision.FP16);
         decodeAttention = decodeAttention(device, fastExact);
         // fast exact: prefill-form passes run AttentionF16's portable flash (created in the reproducible scope), not C2.5
         prefillAttention = fastExact ? null : prefillAttention(device);
         sampler = Sampler.create(device);
-        cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(capacity, PAGE)));
+        if (initialTokens < 1 || initialTokens > capacity) throw new IllegalArgumentException("initial tokens outside 1.." + capacity);
+        maxPages = ceilingBytes == Long.MAX_VALUE ? Math.ceilDiv(capacity, PAGE) : Math.toIntExact(ceilingBytes / PAGE_BYTES);
+        if (maxPages < Math.ceilDiv(initialTokens, PAGE)) throw new IllegalArgumentException("the KV ceiling is below the initial pools");
+        cache = PagedKvCache.create(device, new PagedKvCache.Config(layers.length, KV, HD, PAGE, Math.ceilDiv(initialTokens, PAGE)));
         float[] factors = file.floats("rope_freqs.weight");
         if (factors.length != HD / 2) throw new IllegalArgumentException("RoPE factor count");
         double theta = file.decimal("llama.rope.freq_base");
@@ -187,7 +259,8 @@ final class MetalGraph implements AutoCloseable {
         }
         finalNorm=vector("output_norm.weight");
         head=weight("output.weight",VOCAB,D);
-        logits=buffer(4L*VOCAB);
+        logits=buffer(4L*VOCAB*C24_ROWS);
+        logitBias=buffer(4L*VOCAB); biased=buffer(4L*VOCAB); finiteScratch=buffer(4L*VOCAB); finiteSum=buffer(4L*(FINITE_ROWS+4));
         token=buffer(16);
         positions=buffer(4L*BATCH);
         x0=activation(D); x1=activation(D); norm=activation(D);
@@ -286,7 +359,7 @@ final class MetalGraph implements AutoCloseable {
             dense.encode(e, in, directScratch, out, shape, ep, null, g, residual);
             return;
         }
-        var gemm = w==head ? headGemm : quant;
+        var gemm = w==head ? (m == 1 ? headGemm : headSkinny) : quant;
         if (m <= C24_ROWS && w != head && quant.algorithm(shape, w.shape()) != QuantizedGemm.Algorithm.SKINNY) gemm = skinny;
         gemm.encode(e,in,w.shape,w.data,out,shape,ep,null,g,residual);
     }
@@ -403,12 +476,75 @@ final class MetalGraph implements AutoCloseable {
      * the append).
      */
     int appendAndDraw(PagedKvCache.Sequence seq, int[] ids, int offset, int count, Sampler.Settings settings, boolean reconstruct) {
-        return run(List.of(new Input(seq, ids, offset, count)), new int[] {count - 1}, reconstruct, settings).token();
+        return appendAndDraw(seq, ids, offset, count, settings, reconstruct, null);
+    }
+
+    /**
+     * As {@link #appendAndDraw(PagedKvCache.Sequence, int[], int, int, Sampler.Settings, boolean)}, drawing from
+     * fl(l + b) where {@code bias} gives b (C2.7: bias, then -inf at masked tokens; null draws from l). The logits are
+     * checked finite first, in every build: the sum of l - l over the row must be 0, else the step throws (a bias's bits
+     * equal C2.7's order only for finite logits). A separate dispatch pair in 2b; 0.2.1 folds it into the sampler.
+     */
+    int appendAndDraw(PagedKvCache.Sequence seq, int[] ids, int offset, int count, Sampler.Settings settings, boolean reconstruct,
+            LogitBias bias) {
+        return run(List.of(new Input(seq, ids, offset, count)), new int[] {count - 1}, reconstruct, settings, bias).token();
+    }
+
+    /** Test hook: whether the finiteness check accepts {@code row} (written to the logits buffer, then checked). */
+    boolean logitsFinite(float[] row) {
+        if (row.length != VOCAB) throw new IllegalArgumentException("row width");
+        var bytes = ByteBuffer.allocate(4 * VOCAB).order(ByteOrder.LITTLE_ENDIAN);
+        bytes.asFloatBuffer().put(row);
+        try (var e = device.encoder()) {
+            try (var first = logits.slice(0, 4L * VOCAB)) { e.upload(first, bytes.array()); }
+            var read = checkFinite(e);
+            try (var s = device.queue().submit(e)) { await(s); return finite(read); }
+        }
+    }
+
+    /** Test hook: per-dispatch GPU times of a biased draw's extra work (finiteness check and bias add), profiled alone. */
+    List<LlamaModel.DispatchTime> profileBiasPath(LogitBias bias) {
+        try (var e = device.encoder()) {
+            e.profile();
+            e.upload(logitBias, bias.deviceBytes());
+            checkFinite(e);
+            var view = StridedView.of(0, new long[] {1, VOCAB}, new long[] {VOCAB, 1});
+            elementwise.binary(e, org.dynamisengine.gpu.kernels.Elementwise.Binary.ADD, logits, view, logitBias, view, biased, view);
+            loadedBias = null;
+            try (var s = device.queue().submit(e)) {
+                await(s);
+                return s.dispatchTimings().stream()
+                        .map(d -> new LlamaModel.DispatchTime(d.label() == null ? "" : d.label(), d.time().toNanos())).toList();
+            }
+        }
+    }
+
+    private static final int FINITE_ROWS = 501;   // VOCAB = 501 x 256
+
+    private GpuReadback checkFinite(GpuCommandEncoder e) {
+        var view = StridedView.of(0, new long[] {1, VOCAB}, new long[] {VOCAB, 1});
+        elementwise.binary(e, org.dynamisengine.gpu.kernels.Elementwise.Binary.SUB, logits, view, logits, view, finiteScratch, view);
+        // two levels, so the sum runs on many threadgroups: VOCAB = 501 rows of 256, then the 501 row sums (NaN propagates)
+        var rows = StridedView.of(0, new long[] {FINITE_ROWS, VOCAB / FINITE_ROWS}, new long[] {VOCAB / FINITE_ROWS, 1});
+        reduce.rows(e, org.dynamisengine.gpu.kernels.Reduce.Op.SUM, finiteScratch, rows, finiteSum, StridedView.contiguous(4, FINITE_ROWS));
+        // the total goes to the (consumed) scratch: one dispatch may not read and write the same buffer
+        reduce.rows(e, org.dynamisengine.gpu.kernels.Reduce.Op.SUM, finiteSum, StridedView.of(4, new long[] {1, FINITE_ROWS}, new long[] {FINITE_ROWS, 1}),
+                finiteScratch, StridedView.contiguous(1));
+        try (var sum = finiteScratch.slice(0, 4)) { return e.download(sum); }
+    }
+
+    private static boolean finite(GpuReadback read) {
+        return ByteBuffer.wrap(read.bytes()).order(ByteOrder.LITTLE_ENDIAN).getFloat(0) == 0f;   // NaN != 0
     }
 
     private record Outcome(float[][] logits, int token) {}
 
     private Outcome run(List<Input> inputs, int[] outputs, boolean reconstruct, Sampler.Settings draw) {
+        return run(inputs, outputs, reconstruct, draw, null);
+    }
+
+    private Outcome run(List<Input> inputs, int[] outputs, boolean reconstruct, Sampler.Settings draw, LogitBias bias) {
+        if (bias != null && draw == null) throw new IllegalArgumentException("A logit bias applies to a device draw");
         long started = System.nanoTime();
         int count = 0;
         var segments = new ArrayList<Rows>(inputs.size());
@@ -418,6 +554,7 @@ final class MetalGraph implements AutoCloseable {
             count = Math.addExact(count, segment.count());
         }
         if (count == 0 || count > BATCH) throw new IllegalArgumentException("Invalid packed row count");
+        growFor(segments);
         var input = ByteBuffer.allocate(2 * D * count).order(ByteOrder.LITTLE_ENDIAN);
         var pos = ByteBuffer.allocate(4 * count).order(ByteOrder.LITTLE_ENDIAN);
         for (var segment : inputs) {
@@ -443,18 +580,34 @@ final class MetalGraph implements AutoCloseable {
             var errors = count == 1 ? e.batchErrors(layers.length * ERROR_SLOTS_PER_LAYER) : null;
             for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, errors, reconstruct);
             var reads = new GpuReadback[draw == null ? outputs.length : 0];
-            GpuReadback drawn = null;
-            for (int j=0; j<outputs.length; j++) {
-                try (var row = x0.slice(2L * D * outputs[j], 2L * D)) {
-                    norms.encode(e, Norms.Kind.RMS, row, null, null, finalNorm, null, norm, Norms.Shape.of(1,D,epsilon));
+            GpuReadback drawn = null, finiteRead = null;
+            boolean uploadBias = bias != null && bias != loadedBias;
+            // Output rows go through the final norm one at a time, then the head in groups of up to 16 rows (one read of
+            // the head per group); a device draw takes the last row alone.
+            for (int g0 = 0; g0 < outputs.length; g0 += C24_ROWS) {
+                int g = Math.min(C24_ROWS, outputs.length - g0);
+                for (int j = 0; j < g; j++) {
+                    try (var row = x0.slice(2L * D * outputs[g0 + j], 2L * D); var normed = norm.slice(2L * D * j, 2L * D)) {
+                        norms.encode(e, Norms.Kind.RMS, row, null, null, finalNorm, null, normed, Norms.Shape.of(1,D,epsilon));
+                    }
                 }
-                project(e, norm, head, logits, 1, Epilogue.NONE, null, null,reconstruct);
+                project(e, norm, head, logits, g, Epilogue.NONE, null, null,reconstruct);
                 if (draw == null) {
-                    reads[j] = e.download(logits);
+                    for (int j = 0; j < g; j++) {
+                        try (var row = logits.slice(4L * VOCAB * j, 4L * VOCAB)) { reads[g0 + j] = e.download(row); }
+                    }
                 } else {
                     var last = segments.getLast();
                     int position = last.start() + last.count();   // the drawn token's absolute position
-                    sampler.encode(e, logits, token, Sampler.Shape.of(1, VOCAB), List.of(new Sampler.Draw(draw, position)));
+                    GpuBuffer from = logits;
+                    if (bias != null) {
+                        if (uploadBias) e.upload(logitBias, bias.deviceBytes());
+                        finiteRead = checkFinite(e);
+                        var view = StridedView.of(0, new long[] {1, VOCAB}, new long[] {VOCAB, 1});
+                        elementwise.binary(e, org.dynamisengine.gpu.kernels.Elementwise.Binary.ADD, logits, view, logitBias, view, biased, view);
+                        from = biased;
+                    }
+                    sampler.encode(e, from, token, Sampler.Shape.of(1, VOCAB), List.of(new Sampler.Draw(draw, position)));
                     try (var t = token.slice(0, 4)) { drawn = e.download(t); }
                 }
             }
@@ -465,6 +618,9 @@ final class MetalGraph implements AutoCloseable {
                     result[j] = new float[VOCAB];
                     ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
                 }
+                if (finiteRead != null && !finite(finiteRead))
+                    throw new IllegalStateException("Non-finite logits at a biased draw: C2.7's bias order holds only for finite logits");
+                if (uploadBias) loadedBias = bias;
                 if (drawn != null) drawnToken = ByteBuffer.wrap(drawn.bytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
                 long gpuNs = submission.gpuTime().map(Duration::toNanos).orElse(-1L);
                 var dispatches = profiled ? submission.dispatchTimings().stream()
@@ -481,7 +637,7 @@ final class MetalGraph implements AutoCloseable {
         if (decodeAttention != null) decodeAttention.close();
         if (prefillAttention != null) prefillAttention.close();
         sampler.close();
-        cache.close(); attention.close(); quant.close(); skinny.close(); headGemm.close(); cast.close(); rope.close(); norms.close();
+        cache.close(); attention.close(); quant.close(); skinny.close(); headGemm.close(); headSkinny.close(); elementwise.close(); reduce.close(); cast.close(); rope.close(); norms.close();
         for (var b:buffers.reversed()) b.close();
     }
 }
