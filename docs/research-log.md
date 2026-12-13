@@ -2,6 +2,51 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
+### 2026-12-13: The 16K slow-step bursts are a GPU clock transient, not a C2.4 boundary (hypothesis disproved)
+- Evidence:
+  - The 2b depth sweep missed its straight-line fit at 16K (+2.60%) on bursts of slow steps: 23–32 of 512 per 16K run, about 29 ms instead of 18.
+  - The 16K probe (7 runs at 12K, 16K and 20K) found bursts starting at different key counts in every run and cycle. A key count slow in one cycle ran fast in another, and 2 runs had no bursts. 12K had more bursts than 16K.
+  - During bursts every kernel slowed by 1.2–1.8×, the canary by 1.63× (2 profiled steps; every unprofiled burst step was ~1.6× slow).
+  - Most bursts start in the first ~10 s of decode after a long prefill.
+- Consequence:
+  - 2b's smooth-fit row closed as "not met as specified; explained by a GPU clock state" (the maintainer, 2026-12-13).
+  - Phase 3 measures the transient after pipelining, which changes the GPU's idle pattern, including its effect on a reply's first tokens after a long prompt.
+  - Depth-curve gates judge per-step medians and report bursts separately.
+- Record: `phase2b/probe-16k-2026-12-13/` (report.md, summary.md).
+
+### 2026-12-13: The 32K flip is a GPU clock state, moved by the display and by background load (resolves the open 2026-12-12 entry)
+- Evidence, from an overnight run: 138 runs of 0.2.0 at 32K in alternating display-on/off blocks, background load sampled every 20 s.
+  - **On the GPU, not the host:** the host gap stayed at 1.11–1.18 ms in every state, while GPU time and the canary moved. Slow runs: GPU 24.24 ms vs 23.26, canary +10%. Fast runs: 22.32 vs 22.75.
+  - **Display:** on cost 2.3% (generate() 40.66 vs 41.61 tok/s). Display-on runs without the Aerial wallpaper animating were 0.9% faster.
+  - **Background load:** it made display-off runs faster (mediaanalysisd blocks +0.7%; an App Store update window pushed them to the fast state) and display-on runs slower (the slow state).
+  - **Power and thermal are excluded:** AC and High Power mode all night, no thermal warning, no sleep, no memory pressure.
+- Consequence:
+  - Every timing gate, MLX included, runs with the display off and A/B arms interleaved (README, Measurement conditions).
+  - Long-context stability is judged within one display state; it reproduced in both (0.47% and 0.60% across sets).
+  - Phase 3's 32K baseline is the 2b head's.
+  - The mechanism, a shared performance state set by total load, is a hypothesis.
+- Record: `phase2b/overnight-2026-12-12/` (summary.md); `phase2b/gate-evidence-2b-2026-12-12.md`.
+
+### 2026-12-13: C2.4's KV read rate rises with depth, from 203 to 435 GB/s, so decode time isn't linear in depth
+- Evidence: in the 2b depth sweep, profiled attention.decode read 203, 281, 313, 370, 405 and 435 GB/s at 1K, 2K, 4K, 8K, 16K and 32K; the marginal rate is ~452 GB/s. A straight line through GPU ms per token misses by up to 2.2% even on per-step medians.
+- Consequence:
+  - From Phase 3 on, the depth criterion is each depth within 2% of a fixed non-attention cost plus attention's measured time. It was changed post hoc, and 2b's row stays "not met as specified".
+  - A Phase 3 candidate, after pipelining and the fusions: more C2.4 splits at short contexts, worth about 0.5 ms per token at 4K if 2K–4K reach ~440 GB/s. More splits change the combine order, so it's a versioned C2.4 plan change under Rule A.
+- Record: `phase2b/overnight-2026-12-12/summary.md` (depth sweep); Phase 3 design note section 8.
+
+### 2026-12-13: The per-dispatch profile misstates small kernels; fusions are ranked by unprofiled A/B (method lesson)
+- Evidence:
+  - The K/V projection GEMV profiles at ~1,000 µs per step at 4K and 32K but ~680 at 1K, 2K, 8K and 16K on the 2b head, and at 1,379 at 32K on 0.2.0.
+  - 0.2.0's and 2b's unprofiled GPU time at 32K are equal (22.75 vs 22.74 ms).
+  - Summed dispatch times exceed the unprofiled step by up to 0.58 ms.
+- Consequence: the profile finds candidates; unprofiled A/B runs, interleaved and display off, rank and accept them.
+- Record: Phase 3 design note section 8b.
+
+### 2026-12-13: Cached sampler scratch tightened generate()'s 32K reload spread to 0.24%
+- Evidence: over 5 consecutive 32K reloads with the display off, the 2b head's generate() spread was 0.24%. 0.2.0's 5-run windows had a median of 0.73% (21 windows, 0.14–6.29%). decode(), which never used the sampler, was unchanged (0.74% vs 0.80%).
+- Consequence: per-encode allocation added reload-to-reload variation in generate(); the clock states (entry above) are a separate, larger effect. Only 5 runs: an indication, not a proof.
+- Record: `phase2b/gate-evidence-2b-2026-12-12.md` (reload spread row).
+
 ### 2026-12-12: The 32K two-state flip did not appear in the 2a gate campaign
 - Evidence: W7-3 (published 0.2.0 against PR #5, 5 ABBA pairs per depth): all 16 runs at 32K, warm-ups included, stayed in one state, with decode at 41.1–41.95 tok/s. Every run held a wake assertion on AC in High Power mode, with no thermal limits; the display was off for every 32K run but the first. At 4K, mixed runs (one cycle below 97% of the arm's best) clustered while the display was on and the maintainer was at the machine, but the four warm-ups with the display on were all in the fast state.
 - Consequence: one campaign without the flip neither confirms nor rules out a power-state cause. The 2a gate was judged on per-pair ratios, which don't depend on the flip. Phase 3's 32K baseline still waits for the cause; 2b's diagnostics look for it (proposed: alternate display-on and display-off blocks overnight).
@@ -47,7 +92,7 @@ What the measurements found, newest first, with the key numbers, what each findi
 - Consequence: each C2.8 piece moves the kernel toward the reference, so modelling C2.8 in the reference won't clear the 153; they come from arithmetic the reference doesn't reproduce. The options went back to the maintainer.
 - Record: NNJava exact-tier ablation (2026-12-12).
 
-### 2026-12-12: Open: 32K generation flips between two states, about 40 and 42.4 tok/s, cause unknown
+### 2026-12-12: Open: 32K generation flips between two states, about 40 and 42.4 tok/s, cause unknown (resolved 2026-12-13: a GPU clock state, see above)
 - Evidence: in both arms of the 32K port checks, generation alternated run to run between about 40 and 42.4 tok/s, machine-wide. The canary didn't track it: 24 runs were rejected, and runs at both speeds had `ffn_down` canaries near 2,900 µs. Pairs where both arms ran at the same speed gave 0.996–1.002 (6 pairs).
 - Consequence: assigned to Phase 2b's diagnostics (32K reload spread, the 4K→32K transition). Phase 3's 32K baseline waits for its cause (the maintainer, 2026-12-12).
 - Record: W5 report (Speed, Decode baseline for Phase 3); port checks with the fix, 4K and 32K; overnight record 2026-12-12.
