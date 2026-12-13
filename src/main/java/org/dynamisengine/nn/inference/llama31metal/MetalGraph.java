@@ -361,6 +361,9 @@ final class MetalGraph implements AutoCloseable {
     /** Phase 3: the single-row q|k|v kernel ({@value #QKV_SINGLE_PROPERTY}=true), every layer, both v formats. */
     static final String QKV_SINGLE_PROPERTY = "expresso.qkvSingle";
     private final boolean qkvSingle = Boolean.getBoolean(QKV_SINGLE_PROPERTY);
+    /** Phase 3: the attention norm folded into the single-row q|k|v kernel ({@value #QKV_NORM_PROPERTY}=true). */
+    static final String QKV_NORM_PROPERTY = "expresso.qkvNorm";
+    private final boolean qkvNorm = Boolean.getBoolean(QKV_NORM_PROPERTY);
     static final String FUSED_QKV_PROPERTY = "expresso.fusedQkv";
     private final boolean fusedQkvEnabled = Boolean.getBoolean(FUSED_QKV_PROPERTY);
     private int fusedLayers;
@@ -420,10 +423,18 @@ final class MetalGraph implements AutoCloseable {
     private void layer(GpuCommandEncoder e, List<Rows> segments, int i, int m, GpuBuffer in, GpuBuffer out,
             GpuCommandEncoder.ErrorBatch errors, boolean reconstruct) {
         Layer b=layers[i];
-        norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
+        boolean prologue = m == 1 && qkvNorm && capture == null && quant.supportsPackedQkv();
+        if (!prologue) norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
         GpuBuffer qIn = q, kIn = k, vIn = v;
         GpuBuffer qSlice = null, kSlice = null, vSlice = null;
-        if (m == 1 && qkvSingle && quant.supportsPackedQkv()) {
+        if (prologue) {
+            // Phase 3 (design note 3a): the attention norm folded into the single-row q|k|v dispatch; every group
+            // recomputes norm_f16_h's result bit for bit, so q, k and v are unchanged
+            quant.encodePackedQkvNorm(e, in, b.n1, epsilon, b.q.shape, b.q.data, b.k.shape, b.k.data, b.v.shape, b.v.data, qkv);
+            qIn = qSlice = qkv.slice(0, 2L * D);
+            kIn = kSlice = qkv.slice(2L * D, 2L * KD);
+            vIn = vSlice = qkv.slice(2L * (D + KD), 2L * KD);
+        } else if (m == 1 && qkvSingle && quant.supportsPackedQkv()) {
             // Phase 3 (the maintainer, 2026-12-13): DynamisMLKernels' single-row q|k|v dispatch, every layer (v in Q4_K or
             // Q6_K); each row keeps its SKINNY order (C2.1), so the bits equal the three separate projections
             captureInput(e, b.q, norm, 1);

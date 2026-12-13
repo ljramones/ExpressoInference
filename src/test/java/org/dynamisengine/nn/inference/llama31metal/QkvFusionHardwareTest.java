@@ -43,7 +43,11 @@ class QkvFusionHardwareTest {
     }
 
     private static List<float[]> decodeSingle(Path file, LlamaModel.NumericMode mode) throws Exception {
-        System.setProperty(MetalGraph.QKV_SINGLE_PROPERTY, "true");
+        return decodeSingle(file, mode, MetalGraph.QKV_SINGLE_PROPERTY, "qgemm.qkv.");
+    }
+
+    private static List<float[]> decodeSingle(Path file, LlamaModel.NumericMode mode, String property, String label) throws Exception {
+        System.setProperty(property, "true");
         try (var model = LlamaModel.open(file, 4096, mode); var s = model.session()) {
             model.profileDispatches(true);
             var out = new ArrayList<float[]>();
@@ -51,12 +55,23 @@ class QkvFusionHardwareTest {
             int[] steps = prompt(33, 22);
             for (int i = 1; i < steps.length; i++) {
                 out.add(s.append(new int[] {steps[i]}, 0)[0]);
-                long single = model.lastStep().dispatches().stream().filter(d -> d.label().startsWith("qgemm.qkv.")).count();
+                long single = model.lastStep().dispatches().stream().filter(d -> d.label().startsWith(label)).count();
                 assertEquals(32, single, "every layer's q|k|v in one single-row dispatch");
             }
             return out;
         } finally {
-            System.clearProperty(MetalGraph.QKV_SINGLE_PROPERTY);
+            System.clearProperty(property);
+        }
+    }
+
+    /** Phase 3 (design note 3a): the attention norm folded into the single-row q|k|v kernel, against the unfused path. */
+    @Test void normPrologueDecodeIsBitIdenticalToUnfused() throws Exception {
+        var file = Path.of(System.getProperty("nnjava.test.gguf"));
+        for (var mode : LlamaModel.NumericMode.values()) {
+            var plain = decode(file, mode, false, new int[1]);
+            var folded = decodeSingle(file, mode, MetalGraph.QKV_NORM_PROPERTY, "qgemm.qkvnorm.");
+            for (int i = 0; i < plain.size(); i++) assertArrayEquals(plain.get(i), folded.get(i), mode + ": decode step " + i);
+            System.out.printf("qkv + norm prologue %s: 32 of 32 layers; %d decode steps bit-identical to unfused%n", mode, plain.size());
         }
     }
 
