@@ -16,7 +16,7 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 ## Roadmap and status
 
-**Where we are (2026-12-12):** Phase 2a, the deterministic foundation, is done: same-device determinism, and batch invariance proven in the engine on every row of passes of up to 16 tokens at 4K and 32K, plus a fast exact mode for identical results across devices. Next: the serving foundation (2b), then decode speed to MLX parity.
+**Where we are (2026-12-12):** Phase 2a, the deterministic foundation, is done: same-device determinism, and batch invariance proven in the engine on every row of passes of up to 16 tokens at 4K and 32K, plus a fast exact mode for identical results across devices. Phase 2b, the serving foundation, is in progress: its correctness gates pass, its timing runs overnight, and its gate review is on 2026-12-13. Next: decode speed to MLX parity.
 
 | | Decode 4K / 32K | Prompt 4K / 32K |
 |---|---:|---:|
@@ -29,20 +29,20 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 |---|---|---|---|
 | 1 | Baseline and benchmarks | Done | 2026-12-09 |
 | 2a | Deterministic kernels, contract v2, fast exact mode | Done | 2026-12-12 |
-| 2b | Serving foundation (KV growth, masks, zero allocation) | Next | ~2026-12-14 |
-| 3 | Decode speed to MLX parity | Planned | ~2026-12-17 |
-| 4 | Prompt-lookup speculation (parallel with 3) | Planned | ~2026-12-17 |
-| — | Prompt processing to MLX parity | Planned | ~2026-12-20 |
-| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-22 |
-| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-25 |
-| 7 | Batching and serving | Planned | ~2026-12-29 |
-| 8 | Structured output | Planned | ~2027-01-01 |
-| 9 | Drafter speculation | Planned | ~2027-01-04 |
-| 10 | Mixture-of-experts models | Planned | ~2027-01-08 |
-| 11 | gpt-oss | Planned | ~2027-01-11 |
-| 12 | Hybrid linear-attention models | Planned | ~2027-01-15 |
+| 2b | Serving foundation (KV growth, masks, zero allocation) | In progress | ~2026-12-13 |
+| 3 | Decode speed to MLX parity | Planned | ~2026-12-16 |
+| 4 | Prompt-lookup speculation (parallel with 3) | Planned | ~2026-12-16 |
+| — | Prompt processing to MLX parity | Planned | ~2026-12-19 |
+| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-21 |
+| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-24 |
+| 7 | Batching and serving | Planned | ~2026-12-28 |
+| 8 | Structured output | Planned | ~2026-12-31 |
+| 9 | Drafter speculation | Planned | ~2027-01-03 |
+| 10 | Mixture-of-experts models | Planned | ~2027-01-07 |
+| 11 | gpt-oss | Planned | ~2027-01-10 |
+| 12 | Hybrid linear-attention models | Planned | ~2027-01-14 |
 
-*Dates are projections from the pace so far, revised at each phase gate, not commitments. Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
+*Dates are projections from the pace so far, revised at each phase gate, not commitments. Last revised at 2a's close (2026-12-12). Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
 
 What the measurements found along the way, including the hypotheses they disproved, is in the [research log](docs/research-log.md).
 
