@@ -35,6 +35,15 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 *MLX runs its own 4-bit format, which streams about 8.6% fewer bytes per token, so its raw tok/s isn't like for like with the Q4_K_M rows; % of floor is. llama.cpp and MLX are Phase 1's record (2026-12-09); ExpressoInference is the 2a gate campaign (2026-12-12).*
 
+**Measurement conditions.** From 2026-12-13, every timing gate runs under the same conditions, including the MLX and llama.cpp runs:
+- the M4 Max on AC power, in High Power mode, under a wake assertion;
+- the display off;
+- no CI jobs or builds running;
+- arms compared A/B are interleaved in the same window, never run in separate sessions;
+- background CPU, memory pressure and swap logged for every run.
+
+Why: in Phase 2b's overnight run, display-on runs were 2.3% slower at 32K, and background load moved single runs between GPU states, from 4% slower to 2% faster.
+
 | Phase | What | Status | Date |
 |---|---|---|---|
 | 1 | Baseline and benchmarks | Done | 2026-12-09 |
