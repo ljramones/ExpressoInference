@@ -16,14 +16,15 @@ and carry no time estimate; the README's dates are projections from the pace so 
 | 3·O | Observability: a Phase 3 slice after its gate work, off the critical path; Phase 7 extends it (added 2026-12-13) | 2b | S |
 | 4 | Speculative I: prompt-lookup drafter | 2b | M |
 | 5 | General llama | 1, 2b, 3 | L |
+| 5b | Minimal OpenAI-compatible server (added 2026-12-13) | 5; 2b's admission and sampler; 3·O's receipt | S–M |
 | 6 | Families: Qwen3 dense, Gemma 3 | 5 | M–L |
-| 7 | Batched decode across sessions, within the invariance width | 2b, 4, 5 | M |
+| 7 | Batched decode across sessions, within the invariance width | 2b, 4, 5, 5b | M |
 | 8 | Structured output | 2b, 4, 7 | M |
 | 9 | Speculative II: Llama 3.2 1B drafter | 4, 5, 7 | M |
 | 10 | MoE: Qwen3-30B-A3B, then Mixtral | 6, 7 | L |
 | 11 | gpt-oss (added 2026-12-11) | 10 | L |
 | 12 | Hybrid linear attention: Qwen3.5, Qwen3-Next (added 2026-12-11) | 6 (dense hybrids); 10 (MoE hybrids) | L |
-| LC | Long context: quantized KV cache, opt-in (added 2026-12-11) | 7 | M |
+| LC | Long context: quantized KV cache, opt-in (added 2026-12-11) | 7 (or earlier: an open decision for Phase 5's gate) | M |
 | QT | Track: quant-type coverage, cross-cutting (added 2026-12-11) | per format | per format |
 | — | Deferred: CUDA / DGX Spark; MLA; dynamic sparse attention | — | prerequisites only |
 
@@ -455,12 +456,34 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Device gate:** with the device-name check removed, the portable profile passes every gate on this M4 Max.
   - **Minimum OS:** opening a model below macOS 15 fails with a typed error. A test covers this by simulating the OS version check, since only this macOS 27 machine is available. The `qualify` record states the OS version and build.
   - **Shared binder:** NNJava's GGUF Llama path loads through it, and NNJava's suites pass.
+  - **Open decision at this gate (2026-12-13): the quantized KV cache's timing.** Keep it after Phase 7, or move it ahead of Phases 6 and 7 if long context is a priority. Inputs: the 32K %-of-floor after Phase 3, and SealKV's Apple measurements (encode cost, in-loop reconstruction cost). See "Long context: quantized KV cache".
 - **Risks:**
   - **One test machine:** only this Mac is available, so "any Apple Silicon" is proven by forcing the portable profile here (question 3).
   - **Jinja coverage:** real chat templates use loops, namespaces and filters. A subset engine needs a corpus of real templates as tests.
   - **Byte identity on the 8B:** the assembled graph must reproduce today's fused-kernel selection exactly.
   - **Java heap:** 70B repack memory.
 - **Size (relative):** L.
+
+### Phase 5b: Minimal OpenAI-compatible server (added 2026-12-13)
+
+- **Goal:** serve the engine over the OpenAI-compatible HTTP API that most clients already speak, one stream at a time, without changing a bit.
+- **Depends on:**
+  - 5 (the general loader, and the chat template from GGUF metadata);
+  - 2b (admission with typed refusals; the device sampler, C2.7, with its seed and logit bias);
+  - Phase 3's observability slice (the reproducibility receipt).
+- **In:**
+  - **Endpoints:** `/v1/completions` and `/v1/chat/completions`, streaming (server-sent events) and non-streaming; `/v1/models`.
+  - **One stream at a time:** requests queue FIFO through the existing admission call, and a typed refusal maps to an HTTP error. Phase 7 replaces the queue with batching.
+  - **Chat template** from the GGUF metadata, through Phase 5's loader.
+  - **Parameters:** `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed` (C2.7's seed), `logit_bias` (C2.7's bias); cancellation when the client disconnects.
+  - **The reproducibility receipt** in an extension field of every response: contract version, numeric mode, kernel bundle hash, model hash, seed, sampler settings.
+  - **No new heavy dependencies:** the JDK's HTTP server and virtual threads.
+- **Out:** batching and concurrent decode (Phase 7); multi-process serving.
+- **Exit gate:**
+  - **Bits:** for a fixed seed, the server's tokens equal `generate()`'s, bit for bit, in both numeric modes.
+  - **Streaming:** a streamed response equals the non-streamed one.
+  - **Cancellation:** a client disconnect frees the session's pages.
+- **Size (relative):** S–M.
 
 ### Phase 6: Families, Qwen3 dense and Gemma 3
 
@@ -501,7 +524,8 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 - **Depends on:**
   - 2b (width, KV growth, device sampler);
   - 4 (verify rows share the width);
-  - 5 (works for every qualified model).
+  - 5 (works for every qualified model);
+  - 5b (its server's FIFO queue is what batching replaces).
 - **In:**
   - **Scheduler:** runs on the owner thread, with asynchronous submission so host and GPU overlap.
   - **Cross-session rows:** up to 16 per pass (sessions × verify rows ≤ 16), with per-session page tables and mixed depths in one attention dispatch.
@@ -522,13 +546,14 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **Fitting:** the coefficients are fitted from measured steps on each device and published with the scheduler.
     - **Admission:** appends (prefill-form rows over a long prefix) are admitted only while every decoding session stays within its latency target.
   - **Per session:** streaming and cancellation.
+  - **The 5b server's queue** is replaced by the scheduler's batching; the endpoints and their gates are unchanged.
   - **Observability (2026-12-13):** queue time, batch occupancy, preemptions, scheduler decisions and KV-cache usage, added to Phase 3's metrics snapshot and JFR events under the same rules (no bit changes; overhead measured).
   - **Chunked prefill (2026-12-11):** the scheduler interleaves prompt chunks with decode, so a long prompt doesn't stall the sessions already decoding.
   - **Vector path against matrix units (2026-12-09; restated by D9, 2026-12-11):**
     - **Measure** multi-row throughput on the vector (SKINNY) path for m = 1 to 16.
     - **The batching configuration runs the matrix-unit kernel** for every pass of 1–16 rows, single rows included (D9). It is inside default mode, deterministic and batch-invariant within the configuration; fast exact batching stays on the vector path.
     - **Known cost:** a batching server with one active request runs it at the matrix-unit kernel's single-row speed (MLX's is 1.39–1.61× its single-row kernel on the GEMVs). Choosing the batching configuration is a deployment decision.
-- **Out:** multi-process serving; network APIs.
+- **Out:** multi-process serving. (The single-stream network API is Phase 5b's.)
 - **Exit gate:**
   - **Bits:** every session's tokens are byte-identical to its solo run in the same configuration, with and without prompt lookup.
   - **Throughput:** aggregate 4K decode ≥ 2.0× single at 4 sessions and ≥ 3.0× at 8. MLX reaches 2.3× at 4.
@@ -642,13 +667,14 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 - **Exit gate (2026-12-11):** Phase 11's gate. It first needs this phase's fixed-order rule for the recurrent state update (the contract item above); without it, "bit-identical solo and batched" means nothing for the recurrent state.
 - **Size (relative):** L.
 
-### Long context: quantized KV cache, opt-in (added 2026-12-11; after Phase 7)
+### Long context: quantized KV cache, opt-in (added 2026-12-11; after Phase 7 unless Phase 5's gate moves it earlier)
 
 - **What:** a quantized KV cache, for example K8/V4, opt-in and off by default.
 - **Contract and gates:** its own contract item, and its own accuracy gates and records, separate from FP16 KV.
 - **Why:** at 32K context, the floor rises from about 56 to about 77 tok/s on Llama 3.1 8B (the KV read per generated token falls from about 4.3 GB to about 1.6 GB, plus scales).
 - **Supersedes** the deferred INT8 KV item (one scale per token and KV head, stored quantized and dequantized to FP16 on read on M4). That design is the starting point.
 - **Finer groups (2026-12-11):** the accuracy gates also compare scales per group of 32 dimensions, which Magnitude uses and which 4-bit values may need.
+- **Timing (an open decision for Phase 5's gate, 2026-12-13):** after Phase 7 as planned, or ahead of Phases 6 and 7 if long context is a priority. Inputs: the 32K %-of-floor after Phase 3, and SealKV's Apple measurements (encode cost, in-loop reconstruction cost).
 - **Leading reference (2026-12-13): SealKV** (see Sources), alongside the simpler K8/V4 plan. Its K4V4 stores 4.41 bits per value, which would cut the 32K KV read from about 4.3 GB to about 1.2 GB per token: the 32K floor would rise from about 56 to about 85 tok/s.
   - **Measured on Apple before choosing,** against a plain K8/V4 or INT4 baseline:
     - the encode cost per sealed 16-token block;
@@ -694,7 +720,7 @@ Ideas with a trigger, not yet in a phase. Each names what would make it worth sc
 | Idea | Trigger | Prerequisite | Determinism | References |
 |---|---|---|---|---|
 | **Persistent decode megakernel:** one long-running kernel executes the decode step's instructions in place of one launch per operation (Hazy Research's "No Bubbles" reaches ~78% of H100 bandwidth on Llama-3.2-1B). Not Phase 3. | A host or launch gap left after Phase 3's pipelining and fusions; or small models in Phase 6, where per-launch overhead dominates. | Prove a forward-progress guarantee for spinning threadgroups on Metal and Vulkan (cross-threadgroup counters with ordered visibility) before any kernel work. | Counters gate only when an instruction starts; each instruction's reduction order stays fixed by the contract. | "No Bubbles" (Hazy Research, 2025-05-27); HazyResearch/Megakernels (Sources). |
-| **SealKV for the quantized KV cache:** K4V4 at 4.41 bits per value; the 32K floor would rise from about 56 to about 85 tok/s. The lead reference for the long-context track (after Phase 7), alongside the simpler K8/V4 plan. | The long-context track opens (after Phase 7). | Measure on Apple, against plain K8/V4 or INT4: the encode cost per sealed 16-token block, and the reconstruction cost inside C2.4's inner loop. | If adopted: an opt-in mode with its own captures and KL gate, a fixed rotation seed, deterministic encoding, sealing by position only. | SealKV (Sources); details under "Long context: quantized KV cache". |
+| **SealKV for the quantized KV cache:** K4V4 at 4.41 bits per value; the 32K floor would rise from about 56 to about 85 tok/s. The lead reference for the long-context track (after Phase 7), alongside the simpler K8/V4 plan. | The long-context track opens (after Phase 7, or earlier if Phase 5's gate moves it). | Measure on Apple, against plain K8/V4 or INT4: the encode cost per sealed 16-token block, and the reconstruction cost inside C2.4's inner loop. | If adopted: an opt-in mode with its own captures and KL gate, a fixed rotation seed, deterministic encoding, sealing by position only. | SealKV (Sources); details under "Long context: quantized KV cache". |
 
 ## Sources (design references; added 2026-12-13)
 
