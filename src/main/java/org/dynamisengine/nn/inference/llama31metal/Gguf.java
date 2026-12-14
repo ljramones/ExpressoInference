@@ -30,6 +30,8 @@ final class Gguf implements AutoCloseable {
     private final MemorySegment data;
     private final Map<String, Tensor> tensors = new LinkedHashMap<>();
     private final Map<String, Object> metadata = new LinkedHashMap<>();
+    /** Phase 3·O: each metadata entry's raw bytes in the file (key, type and value), [start, end), in file order. */
+    private final Map<String, long[]> entries = new LinkedHashMap<>();
 
     public static Gguf open(Path path) throws IOException {
         Arena arena = Arena.ofShared();
@@ -51,11 +53,13 @@ final class Gguf implements AutoCloseable {
         long tensorCount = in.count();
         long metadataCount = in.count();
         for (long i = 0; i < metadataCount; i++) {
+            long entryStart = in.offset;
             String key = in.string();
             Object value = in.metadata(in.int32());
             if (metadata.putIfAbsent(key, value) != null) {
                 throw new IllegalArgumentException("Duplicate GGUF key " + key);
             }
+            entries.put(key, new long[] {entryStart, in.offset});
         }
         long alignment = metadata.containsKey("general.alignment") ? integer("general.alignment") : 32;
         if (alignment <= 0 || (alignment & (alignment - 1)) != 0) {
@@ -215,6 +219,46 @@ final class Gguf implements AutoCloseable {
     public float[] embedding(int tokenId) {
         var packed = rows(tensor("token_embd.weight"), tokenId, 1);
         return packed.matrix().dequantize(packed.bytes());
+    }
+
+    /** Not part of the tokenizer digest: the engine applies no chat template before Phase 5b-2. */
+    static final String CHAT_TEMPLATE = "tokenizer.chat_template";
+
+    /**
+     * Phase 3·O receipt: SHA-256 of the whole file (the checkpoint's content address, as the bits gates check it). Reads
+     * every byte once: seconds for an 8B checkpoint, so it is computed only when a receipt asks for it.
+     */
+    byte[] sha256() {
+        var md = Identity.digest();
+        long chunk = 1L << 30;
+        for (long at = 0; at < data.byteSize(); at += chunk) {
+            md.update(data.asSlice(at, Math.min(chunk, data.byteSize() - at)).asByteBuffer());
+        }
+        return md.digest();
+    }
+
+    /**
+     * Phase 3·O receipt: SHA-256 of the raw bytes (key, type and value, as stored) of every {@code tokenizer.*} metadata
+     * entry except the chat template, in file order: the vocabulary, token types, merges, special IDs and pre-tokenizer.
+     */
+    byte[] tokenizerSha256() {
+        var md = Identity.digest();
+        for (var e : entries.entrySet()) {
+            if (!e.getKey().startsWith("tokenizer.") || e.getKey().equals(CHAT_TEMPLATE)) continue;
+            long[] range = e.getValue();
+            md.update(data.asSlice(range[0], range[1] - range[0]).asByteBuffer());
+        }
+        return md.digest();
+    }
+
+    /**
+     * Phase 3·O efficiency: the bytes of every tensor but the gathered embedding, which one decode step reads once each
+     * (bench/report.py's weight inventory).
+     */
+    long weightBytes() {
+        long total = 0;
+        for (var t : tensors.values()) if (!t.name().equals("token_embd.weight")) total = Math.addExact(total, t.byteSize());
+        return total;
     }
 
     @Override public void close() { arena.close(); }

@@ -85,6 +85,72 @@ public final class LlamaModel implements AutoCloseable {
         @Override public long[] stepGpuNs() { return stepGpuNs.clone(); }
     }
 
+    /**
+     * Phase 3·O: why a {@link Session#generate} ended. {@code END_TOKEN}: the checkpoint's end-of-text, end-of-message or
+     * end-of-turn token (it takes precedence when a token is also an extra stop); {@code STOP_TOKEN}: one of the caller's
+     * extra stop tokens; {@code LENGTH}: maxNewTokens reached (or zero); {@code FAILED}: the call threw.
+     */
+    public enum FinishReason { END_TOKEN, STOP_TOKEN, LENGTH, FAILED }
+
+    /**
+     * Phase 3·O: one one-row step that ran the vocabulary head. {@code generate}: a generate() step, whose wall time is the
+     * time since the previous token was read back (with pipelining, the effective step time); otherwise a decode()/append()
+     * step, whose wall time is {@link StepTiming#wallNs()}. GPU time from the command buffer's timestamps (-1 without);
+     * host gap = wall - GPU (-1 without GPU time); {@code slow}: wall above 105% of the rolling median of the previous 64
+     * steps of the same kind (once 16 are in). {@code bytes}: the weights plus the KV its row reads ({@code keys} keys);
+     * {@code bandwidthGBps} = bytes / wall, and {@code floorFraction} that over the reference read bandwidth
+     * ({@code -Dexpresso.metrics.referenceGBps}, default 498.7).
+     */
+    public record StepMetrics(boolean generate, int keys, long wallNs, long gpuNs, long hostGapNs, boolean slow, long bytes,
+                              double bandwidthGBps, double floorFraction) {}
+
+    /**
+     * Phase 3·O: one {@link Session#generate}, summarized from the times it already records ({@link GenerationTiming}).
+     * Prompt tok/s = prompt tokens / time to first token. Inter-token percentiles are nearest-rank (the bench's rule) over
+     * the times between consecutive tokens; -1 with fewer than two tokens. Decode wall, GPU and host gap cover the steps
+     * that drew tokens 1.. (GPU and gap -1 without timestamps); bytes, bandwidth and floor fraction as {@link StepMetrics},
+     * summed over those steps.
+     */
+    public record RequestMetrics(int startPosition, int promptTokens, int generatedTokens, FinishReason finishReason,
+                                 boolean pipelined, long timeToFirstTokenNs, double promptTokensPerSecond,
+                                 long interTokenP50Ns, long interTokenP95Ns, long interTokenP99Ns, double decodeTokensPerSecond,
+                                 long decodeWallNs, long decodeGpuNs, long decodeHostGapNs, int slowSteps,
+                                 long decodeBytes, double bandwidthGBps, double floorFraction) {}
+
+    /**
+     * Phase 3·O: the model's metrics (roadmap Phase 3, "Observability slice"), a plain record with no dependencies, for
+     * callers to export to Prometheus, OpenTelemetry or logs themselves. Counters cover the work done while metrics were
+     * collected; {@code kv}, {@code kvGrowths}, {@code kvGrowthPauseNs} and {@code refusals} cover everything since the model
+     * opened.
+     * <ul>
+     *   <li>requests: generate() calls, their prompt and generated tokens;</li>
+     *   <li>prefill: passes of more than one row (and generate()'s prompt passes), their rows, wall and GPU time;</li>
+     *   <li>decode: one-row steps that ran the head (generate() and logits steps), their wall, GPU time and bytes read, slow
+     *       steps; {@code kvAppends}: one-row passes with no logits (generate()'s last append); {@code discardedSteps}:
+     *       pipelined steps submitted past a stop;</li>
+     *   <li>the last decode step and the rolling medians (generate() steps and logits steps, with their window sizes);</li>
+     *   <li>efficiency: the reference read bandwidth, the weight bytes per step and KV bytes per key;</li>
+     *   <li>KV: usage, pages admitted ahead of written positions now ({@code admittedPages}), growths and their total pause,
+     *       admissions, pages admitted by them, admission refusals, and every KV refusal ({@code refusals});</li>
+     *   <li>the last generate() on any session.</li>
+     * </ul>
+     */
+    public record MetricsSnapshot(boolean collecting, long requests, long promptTokens, long generatedTokens,
+                                  long prefillPasses, long prefillRows, long prefillWallNs, long prefillGpuNs,
+                                  long decodeSteps, long decodeWallNs, long decodeGpuNs, long decodeBytes, long slowSteps,
+                                  long kvAppends, long discardedSteps,
+                                  StepMetrics lastStep, long generateMedianNs, int generateWindow, long logitsMedianNs, int logitsWindow,
+                                  double referenceGBps, long weightBytesPerStep, long kvBytesPerToken,
+                                  KvUsage kv, int admittedPages, int kvGrowths, long kvGrowthPauseNs, long admissions, long pagesAdmitted,
+                                  long admissionRefusals, long refusals, RequestMetrics lastRequest) {
+        /** Free KV pages now. */
+        public int kvFreePages() { return kv.poolPages() - kv.usedPages(); }
+        /** Bytes read per wall second over every decode step, GB/s. */
+        public double decodeBandwidthGBps() { return decodeWallNs > 0 ? (double) decodeBytes / decodeWallNs : 0; }
+        /** {@link #decodeBandwidthGBps()} over the reference read bandwidth: the fraction of the memory floor reached. */
+        public double decodeFloorFraction() { return decodeBandwidthGBps() / referenceGBps; }
+    }
+
     private final Thread owner = Thread.currentThread();
     private final Gguf file;
     private final GpuDevice device;
@@ -97,6 +163,13 @@ public final class LlamaModel implements AutoCloseable {
     private final PrefillPrecision loadPrecision;
     private boolean closed;
     private LlamaTokenizer tokenizer;
+    /** Phase 3·O: the metrics recorder (created on first use) and whether steps are recorded now (off by default). */
+    private Metrics recorder;
+    private boolean collecting;
+    /** Phase 3·O receipt: the kernel and route flags when the model opened (the libraries read theirs at load). */
+    private final java.util.Map<String, String> flags = Identity.flags(System.getProperties());
+    /** Phase 3·O receipt: digests and the device fingerprint, computed when a receipt first asks. */
+    private String modelDigest, tokenizerDigest, deviceFingerprint;
 
     /**
      * The numeric mode (contract v2). {@code -Dexpresso.numeric=fast-exact} makes {@link #FAST_EXACT} the default of
@@ -189,6 +262,7 @@ public final class LlamaModel implements AutoCloseable {
             var times = new LoadTimes(System.nanoTime()-start, openNs, graph.repackNs(), graph.uploadNs(), graph.rangeNs());
             var model = new LlamaModel(file, device, graph, capacity, times, precision);
             model.allocations = counter;
+            if (Metrics.enabledByProperty()) model.collectMetrics(true);   // Phase 3·O, -Dexpresso.metrics=true
             return model;
         } catch (RuntimeException | Error failure) {
             try {
@@ -277,6 +351,107 @@ public final class LlamaModel implements AutoCloseable {
 
     /** Whether generate() pipelines its steps now. */
     public synchronized boolean pipelinesGenerate() { requireOpen(); return graph.pipelining(); }
+
+    /**
+     * Phase 3·O observability (roadmap Phase 3, "Observability slice"): records per-step, per-request and KV metrics
+     * ({@link #metrics()}), each generate()'s summary and receipt ({@link Session#lastRequest()},
+     * {@link Session#lastReceipt()}), and JFR events (prefill, decode step, sampler, KV growth, admission) while a recording
+     * enables them. Off by default; {@code -Dexpresso.metrics=true} opens models collecting. Set between requests.
+     * <p>
+     * Collecting changes no bit, dispatch, buffer or order: it reads only what the host already holds after each step
+     * (the step's {@link StepTiming}, generate()'s token times, the drawn token, the KV pool's counters), takes no
+     * timestamps of its own and never touches the device. Per-dispatch profiling ({@link #profileDispatches}) stays a
+     * separate diagnostic, off by default.
+     */
+    public synchronized void collectMetrics(boolean enabled) {
+        requireOpen();
+        if (enabled) {
+            var m = recorder();
+            m.enableEvents();
+            m.growthsSeen = graph.growthCount();   // growths while not collecting aren't reported as events later
+        }
+        collecting = enabled;
+    }
+
+    /** Whether the model collects metrics now. */
+    public synchronized boolean collectsMetrics() { requireOpen(); return collecting; }
+
+    /** Phase 3·O: a snapshot of the model's metrics ({@link MetricsSnapshot}); counters are zero if never collected. */
+    public synchronized MetricsSnapshot metrics() {
+        requireOpen();
+        var m = recorder();
+        var kv = graph.kvUsage();
+        var growths = graph.growths();
+        long pause = 0;
+        for (var g : growths) pause += g.pauseNs();
+        int admitted = 0;
+        for (var s : sessions) admitted += Math.max(0, s.sequence.pages().length - Math.ceilDiv(s.sequence.tokens(), kv.pageTokens()));
+        return new MetricsSnapshot(collecting, m.requests, m.promptTokens, m.generatedTokens,
+                m.prefillPasses, m.prefillRows, m.prefillWallNs, m.prefillGpuNs,
+                m.decodeSteps, m.decodeWallNs, m.decodeGpuNs, m.decodeBytes, m.slowSteps, m.kvAppends, m.discardedSteps,
+                m.lastStep(), m.generateMedianNs(), m.generateWindowSize(), m.logitsMedianNs(), m.logitsWindowSize(),
+                m.referenceGBps(), m.weightBytes(), m.kvBytesPerToken(),
+                kv, admitted, growths.size(), pause, m.admissions, m.pagesAdmitted, m.admissionRefusals, graph.refusals(), m.lastRequest);
+    }
+
+    private Metrics recorder() {
+        if (recorder == null) {
+            recorder = new Metrics(file.weightBytes(), Metrics.KV_BYTES_PER_TOKEN, Metrics.referenceFromProperty());
+            recorder.growthsSeen = graph.growthCount();
+        }
+        return recorder;
+    }
+
+    /** Phase 3·O: records the pass that just completed ({@link MetalGraph#lastStep()}); keys -1 for a pass over several sessions. */
+    private void observePass(int keys) {
+        var step = graph.lastStep();
+        recorder.pass(step.rows(), step.outputRows(), keys, step.wallNs(), step.gpuNs());
+        observeGrowths();
+    }
+
+    /** Phase 3·O: KV growths since the last look, as events (growths happen inside a step's submission). */
+    private void observeGrowths() {
+        for (int n = graph.growthCount(); recorder.growthsSeen < n; ) recorder.growth(graph.growth(recorder.growthsSeen++));
+    }
+
+    /**
+     * Phase 3·O receipt: the SHA-256 of the GGUF file, hex (the checkpoint's content address). Computed the first time
+     * it's asked for, by reading the whole file once (seconds for the 8B checkpoint), then kept.
+     */
+    public synchronized String modelDigest() {
+        requireOpen();
+        if (modelDigest == null) modelDigest = java.util.HexFormat.of().formatHex(file.sha256());
+        return modelDigest;
+    }
+
+    private String tokenizerDigest() {
+        if (tokenizerDigest == null) tokenizerDigest = java.util.HexFormat.of().formatHex(file.tokenizerSha256());
+        return tokenizerDigest;
+    }
+
+    private String deviceFingerprint() {
+        if (deviceFingerprint == null) deviceFingerprint = Identity.device(device);
+        return deviceFingerprint;
+    }
+
+    /** Phase 3·O: what a generate() leaves for its receipt, captured when it ends (cheap); digests come when asked for. */
+    private record RequestRecord(int startPosition, int[] prompt, int maxNewTokens, int[] output, FinishReason reason,
+                                 double temperature, long seed, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings,
+                                 int[] stops, LogitBias bias, boolean pipelined, java.util.Map<String, String> routes) {}
+
+    private Receipt receipt(RequestRecord r, PrefillPrecision precision) {
+        var s = r.settings();
+        var sampling = new Receipt.Sampling(r.temperature(), r.seed(), s.temperature(), s.topK(), s.topP(), s.seed(), r.stops(),
+                r.bias() == null ? null : Identity.sha256(r.bias().deviceBytes()));
+        var execution = new Receipt.Execution(capacity, MetalGraph.BATCH, precision, r.pipelined(), r.routes(), flags,
+                deviceFingerprint(), System.getProperty("os.name") + " " + System.getProperty("os.version") + " " + System.getProperty("os.arch"),
+                Identity.osBuild(), Runtime.version() + " (" + System.getProperty("java.vm.vendor") + ")");
+        var request = new Receipt.Request(r.startPosition(), r.prompt().length, Identity.sha256(r.prompt()), r.maxNewTokens(),
+                r.output().length, Identity.sha256(r.output()), r.reason());
+        return new Receipt(Identity.engineVersion(), Identity.CONTRACT, numericMode(), Identity.kernelLibraryVersion(),
+                Identity.shaderManifestDigest(), Identity.gpuRuntimeVersion(), modelDigest(), tokenizerDigest(), null,
+                sampling, execution, request);
+    }
 
     /** Test hook (Phase 3 pipelining): the device gather's FP16 embedding rows for {@code ids}, row t at 2 * 4096 * t. */
     synchronized byte[] gatherEmbeddings(int[] ids) { requireOpen(); return graph.gatherEmbeddings(ids); }
@@ -412,6 +587,7 @@ public final class LlamaModel implements AutoCloseable {
         // Each participating request has fewer than 512 rows. Adding rows across callers must never
         // authorize a precision change that their individual projections would not have selected.
         graph.append(inputs, new int[0], false);
+        if (collecting) observePass(-1);
         for (var q : pack) q.state = QuestionState.INGESTED;
     }
 
@@ -449,6 +625,7 @@ public final class LlamaModel implements AutoCloseable {
                     float[] result;
                     if (state == QuestionState.INGESTED || ids.length == 1) {
                         result = graph.append(staged, ids, ids.length - 1, 1, new int[]{0}, false)[0];
+                        if (collecting) observePass(staged.tokens());
                     } else {
                         result = session.appendTo(staged, ids, new int[]{ids.length - 1}, MetalGraph.BATCH)[0];
                     }
@@ -559,6 +736,10 @@ public final class LlamaModel implements AutoCloseable {
         private GenerationTiming lastGeneration;
         private final long seed;
         private int forks;
+        /** Phase 3·O: the last generate()'s summary and receipt inputs (null unless metrics were collected for it). */
+        private RequestMetrics lastRequest;
+        private RequestRecord lastRecord;
+        private Receipt lastReceipt;
 
         private Session(PagedKvCache.Sequence sequence, PrefillPrecision precision, long seed) {
             this.sequence = sequence;
@@ -581,7 +762,22 @@ public final class LlamaModel implements AutoCloseable {
                 usable();
                 if (tokens < 0 || tokens > (long) capacity - sequence.tokens())
                     throw new IllegalArgumentException("Admission exceeds the remaining context: " + tokens);
-                graph.admit(sequence, tokens);
+                if (!collecting) {
+                    graph.admit(sequence, tokens);
+                    return;
+                }
+                // Phase 3·O: the pages it took, from the pool's host-side counters before and after
+                int before = graph.kvUsage().usedPages();
+                try {
+                    graph.admit(sequence, tokens);
+                } catch (KvCapacityException refused) {
+                    var kv = graph.kvUsage();
+                    recorder.admission(tokens, 0, kv.usedPages(), kv.poolPages(), true);
+                    throw refused;
+                }
+                var kv = graph.kvUsage();
+                recorder.admission(tokens, kv.usedPages() - before, kv.usedPages(), kv.poolPages(), false);
+                observeGrowths();
             }
         }
 
@@ -621,6 +817,26 @@ public final class LlamaModel implements AutoCloseable {
         }
         /** Timing of this session's last completed {@link #generate}, or null before the first. */
         public GenerationTiming lastGeneration() { synchronized (LlamaModel.this) { requireLive(); return lastGeneration; } }
+
+        /**
+         * Phase 3·O: the summary of this session's last {@link #generate} ({@link RequestMetrics}), or null if metrics weren't
+         * collected for it ({@link LlamaModel#collectMetrics}).
+         */
+        public RequestMetrics lastRequest() { synchronized (LlamaModel.this) { requireLive(); return lastRequest; } }
+
+        /**
+         * Phase 3·O: the reproducibility receipt of this session's last {@link #generate} ({@link Receipt}), or null if
+         * metrics weren't collected for it. Built on the first call; the first receipt of a model computes the model's
+         * digest ({@link LlamaModel#modelDigest()}: reads the whole file once).
+         */
+        public Receipt lastReceipt() {
+            synchronized (LlamaModel.this) {
+                requireLive();
+                if (lastRecord == null) return null;
+                if (lastReceipt == null) lastReceipt = receipt(lastRecord, precision);
+                return lastReceipt;
+            }
+        }
 
         /** Committed position; staged private rows become visible when their question finishes. */
         public int position() { synchronized (LlamaModel.this) { requireLive(); return sequence.tokens(); } }
@@ -684,6 +900,7 @@ public final class LlamaModel implements AutoCloseable {
                 int[] local=new int[next-first];
                 for (int j=0;j<local.length;j++) local[j]=rows[first+j]-offset;
                 var result=graph.append(target, ids, offset, count, local, precision.reconstructs());
+                if (collecting) observePass(target.tokens());
                 System.arraycopy(result,0,outputs,first,local.length);
             }
             return outputs;
@@ -729,10 +946,14 @@ public final class LlamaModel implements AutoCloseable {
                 long[] gpu=new long[maxNewTokens];
                 var dispatches=new ArrayList<List<DispatchTime>>();
                 int count=0;
+                // Phase 3·O: this request's metrics hooks, fixed at its start (null when not collecting)
+                int startPosition = sequence.tokens();
+                var obs = collecting ? new Observation(startPosition + ids.length, settings, bias != null, graph.pipelining()) : null;
+                boolean failed = false;
                 try {
                     if (maxNewTokens == 0) { appendTo(sequence, ids, new int[0], MetalGraph.BATCH); return tokens; }
                     if (graph.pipelining()) {
-                        count = generatePipelined(ids, settings, bias, stops, tokens, selected, gpu, dispatches);
+                        count = generatePipelined(ids, settings, bias, stops, tokens, selected, gpu, dispatches, obs);
                         return Arrays.copyOf(tokens, count);
                     }
                     int token=draw(ids, settings, bias);
@@ -740,6 +961,7 @@ public final class LlamaModel implements AutoCloseable {
                     while (true) {
                         selected[count]=System.nanoTime();
                         tokens[count++]=token;
+                        if (obs != null) obs.drew(count - 1, selected, token);
                         boolean stop = isEndOfGeneration(token) || Arrays.binarySearch(stops,token)>=0;
                         if (stop || count==tokens.length) {
                             appendTo(sequence, new int[]{token}, new int[0], MetalGraph.BATCH);   // into KV, no head
@@ -749,6 +971,7 @@ public final class LlamaModel implements AutoCloseable {
                         noteStep(gpu, dispatches, count);
                     }
                 } catch (RuntimeException | Error failure) {
+                    failed = true;
                     if (failure instanceof KvCapacityException) throw failure;   // the refused pass or step changed nothing; earlier passes or steps of this call stay in KV
                     // As append: a failed command can leave the GPU or reserved KV pages partially advanced.
                     try {
@@ -761,6 +984,14 @@ public final class LlamaModel implements AutoCloseable {
                     long[] gaps=new long[Math.max(0,count-1)];
                     for (int i=1;i<count;i++) gaps[i-1]=selected[i]-selected[i-1];
                     lastGeneration=new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps, Arrays.copyOf(gpu, count), dispatches);
+                    if (obs != null) {
+                        obs.finish(startPosition, ids, maxNewTokens, Arrays.copyOf(tokens, count), failed, stops, start, selected, gpu,
+                                temperature, seed, bias);
+                    } else {
+                        lastRequest = null;
+                        lastRecord = null;
+                        lastReceipt = null;
+                    }
                 }
             }
         }
@@ -789,7 +1020,8 @@ public final class LlamaModel implements AutoCloseable {
          * as in the unpipelined loop.
          */
         private int generatePipelined(int[] ids, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings, LogitBias bias,
-                                      int[] stops, int[] tokens, long[] selected, long[] gpu, List<List<DispatchTime>> dispatches) {
+                                      int[] stops, int[] tokens, long[] selected, long[] gpu, List<List<DispatchTime>> dispatches,
+                                      Observation obs) {
             int last=(ids.length-1)/MetalGraph.BATCH*MetalGraph.BATCH;
             if (last>0) appendTo(sequence, Arrays.copyOf(ids,last), new int[0], MetalGraph.BATCH);
             var current = graph.submitDraw(sequence, ids, last, ids.length-last, settings, precision.reconstructs(), bias);
@@ -809,12 +1041,14 @@ public final class LlamaModel implements AutoCloseable {
                     noteStep(gpu, dispatches, count);
                     selected[count] = System.nanoTime();
                     tokens[count++] = token;
+                    if (obs != null) obs.drew(count - 1, selected, token);
                     boolean stop = isEndOfGeneration(token) || Arrays.binarySearch(stops, token) >= 0;
                     if (stop || count == tokens.length) {
                         if (next != null) {   // rule 3: its KV write is the stop token's append
                             var discarded = next;
                             next = null;
                             graph.discard(discarded);
+                            if (obs != null) obs.discarded();
                         } else {
                             appendTo(sequence, new int[]{token}, new int[0], MetalGraph.BATCH);   // into KV, no head
                         }
@@ -831,6 +1065,57 @@ public final class LlamaModel implements AutoCloseable {
                     }
                     throw failure;
                 }
+            }
+        }
+
+        /**
+         * Phase 3·O: one generate()'s metrics hooks, created only while collecting. Each reads what the loop already has
+         * after a token is read back: the drawing step's {@link StepTiming} ({@link MetalGraph#lastStep()}) and the token
+         * times in {@code selected}; it takes no timestamps and submits nothing.
+         */
+        private final class Observation {
+            /** Keys the step drawing token 0 attends: the session's position after the prompt. */
+            private final int firstKeys;
+            private final org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings;
+            private final boolean biased, pipelined;
+            private int slow;
+
+            Observation(int firstKeys, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings, boolean biased, boolean pipelined) {
+                this.firstKeys = firstKeys;
+                this.settings = settings;
+                this.biased = biased;
+                this.pipelined = pipelined;
+            }
+
+            /**
+             * Token i was read back at {@code selected[i]}. Its step is the prompt's last pass for i = 0; for i >= 1 the step
+             * that appended token i - 1, whose wall time is the time since token i - 1 was read back.
+             */
+            void drew(int i, long[] selected, int token) {
+                var step = graph.lastStep();
+                int keys = firstKeys + i;
+                if (i == 0) recorder.promptPass(step.rows(), step.outputRows(), keys, step.wallNs(), step.gpuNs());
+                else if (recorder.decodeStep(true, keys, selected[i] - selected[i - 1], step.gpuNs())) slow++;
+                recorder.draw(keys, token, settings, biased);
+                observeGrowths();
+            }
+
+            void discarded() { recorder.discarded(); }
+
+            /** Summarizes the request and keeps its receipt's inputs (built on {@link #lastReceipt()}). */
+            void finish(int startPosition, int[] prompt, int maxNewTokens, int[] output, boolean failed, int[] stops, long start,
+                        long[] selected, long[] gpu, double temperature, long seed, LogitBias bias) {
+                int n = output.length;
+                FinishReason reason = failed ? FinishReason.FAILED
+                        : n == 0 ? FinishReason.LENGTH
+                        : isEndOfGeneration(output[n - 1]) ? FinishReason.END_TOKEN
+                        : Arrays.binarySearch(stops, output[n - 1]) >= 0 ? FinishReason.STOP_TOKEN
+                        : FinishReason.LENGTH;
+                lastRequest = recorder.request(startPosition, prompt.length, n, reason, pipelined, start, selected, gpu, slow);
+                lastRecord = new RequestRecord(startPosition, prompt, maxNewTokens, output, reason, temperature, seed, settings, stops,
+                        bias, pipelined, graph.routes());
+                lastReceipt = null;
+                observeGrowths();
             }
         }
 
