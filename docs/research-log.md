@@ -2,6 +2,55 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
+### 2026-12-14: A hardware exp2 would break C2.4's cross-backend bits, and C2.4's software exp costs under 0.05 ms per token today (design rationale, with a caveat for the shared KV read)
+- Evidence: every FP32 input in [−70, 0], the whole range C2.4's exp sees (1,116,471,298 values), on the M4 Max.
+  - **Hardware exp2 against the contract:** `exp2(x·log2e)` differs from the contract's software exp on 12.05% of
+    inputs, by up to 60 ulp. Most of that comes from rounding x·log2e to FP32 before the exp2; against a correctly
+    rounded exp2 of the same argument it differs on 9.79%, by up to 2 ulp.
+  - **Same GPU, different compile mode:** Metal and MoltenVK share the exp2 instruction, so their exp2 bits agree. But
+    `exp` itself varies with the compile mode on the same GPU: Metal's fast-math `exp` and MoltenVK's `exp` (compiled
+    precise) disagree on 3.66% of inputs, by up to 60 ulp.
+  - **The contract's software exp** gives identical bits on Metal (hand MSL and Slang) and MoltenVK, within 1 ulp of the
+    correctly rounded exp.
+  - **Cost** (unprofiled, KV cold, arms interleaved, ×32 layers): switching to the hardware exp2 would save 0.017 ms per
+    token at 4K and 0.039–0.052 ms at 32K. Removing the exp entirely would save 0.019 and 0.023–0.046 ms. Today's C2.4
+    is memory-bound, so the exp barely shows.
+- Consequence:
+  - The contract keeps the software exp, and the bit-identical faster exp wasn't built: its bound is under the
+    maintainer's 0.10 ms threshold.
+  - **Caveat:** once a threadgroup serves several query rows from each K/V load, the kernel stops being memory-bound and
+    the exp shows. On the shipped two-row kernel its cost is 8–9× the one-row figure (+4.2 µs per pass at 4K, +13.9 at
+    32K). Indicatively that is ~0.07 and ~0.22 ms per token at four rows. The shared KV read is therefore reported net
+    of the exp cost, and the faster exp is built if that cost crosses 0.10 ms at either depth (the maintainer,
+    2026-12-14).
+- Record: `phase3/c24-exp-2026-12-14/report.md`; DMK `b80ee8e` (`C24ExpProbe`, test-only).
+
+### 2026-12-14: GEMV savings transfer to the engine at ~0.85, not 0.6 (assumption disproved)
+- Evidence: Phase 3 ladder S1, the one-row SKINNY entry against the generic SKINNY in one jar (bit-identical, 5
+  interleaved rounds per depth).
+  - **Engine speed:** 4K went from 75.29 to 77.62 tok/s (0.41 ms saved); 32K from 45.37 to 46.42 (0.40 ms).
+  - **Kernel time:** profiled, the SKINNY family (q, the stacked q|k|v, o and the head) fell by 471 µs per token at 4K
+    and 473 at 32K. The unprofiled saving was 0.86× and 0.85× of that.
+- Consequence: Phase 3 projects the remaining GEMV items at 0.85 of their profiled or standalone savings (the
+  maintainer, 2026-12-14). Latency-bound kernels on the critical path keep 1.0 (the norm transferred fully).
+- Record: `phase3/ladder-s1-2026-12-14/`; Phase 3 design note section 15.
+
+### 2026-12-14: Our small decode kernels run at llama.cpp's per-call speed; the RMS norm was the only outlier (negative result)
+- Evidence: shader-timeline traces at 4K and 32K for ours, llama.cpp b12977 and MLX, decode rows only, recorded
+  durations cross-checked start to dependent start.
+  - **Per call:** the attention combine, RoPE and the KV write run at 1.0–1.2× llama.cpp's per-call time. The combine is
+    about 10 µs per token behind, RoPE 11–13 µs at 4K and level at 32K, the embedding 2–4 µs.
+  - **Where we spend less:** one KV-write dispatch where llama.cpp uses two; SwiGLU and the residual adds folded into
+    our GEMV epilogues, where llama.cpp spends 0.04–0.2 ms per token on separate kernels.
+  - **The sampler** (~19–24 µs per token) has no llama-bench counterpart, since llama-bench doesn't sample.
+- Consequence:
+  - Nothing was rewritten.
+  - The small kernels' remaining cost is their 96 dispatch transitions, which the RoPE + KV-write fold removes.
+  - The qualification reports sampling separately.
+  - A bit-identical sampler rewrite becomes the first follow-up if the final qualification lands within ~20 µs per
+    token of a tier boundary (the maintainer, 2026-12-14).
+- Record: `phase3/small-kernel-sweep-2026-12-14/ranking.md`.
+
 ### 2026-12-14: The fast RMS norm saves 0.77 ms per token at 4K and 0.71 at 32K in the engine, above its 0.31–0.54 ms projection (assumption disproved)
 - Evidence: Phase 3 ladder N, one jar with the shipped and fast norm selected by a switch, 5 interleaved rounds per depth, display off on all 20 runs.
   - The fast norm keeps each thread's values in registers, issues its loads up front and keeps the reduction tree, so its output is bit-identical. It passed the bits gate.
