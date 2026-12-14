@@ -2,6 +2,39 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
+### 2026-12-14: Concurrent encoding with barriers is slower than serial encoding for single-token decode (negative result; Phase 3 drops it)
+- Evidence: a synthetic decode step, unprofiled: 389 dispatches with the 8B step's per-kernel bytes and threadgroup counts, cold, one command buffer per step, 3 × 100 interleaved rounds, display off.
+  - A dependent transition in a serial encoder costs ~2.1 µs at 4K and ~1.1 µs at 32K. That is the same depth dependence as the engine's own price per removed dispatch (4 µs and 1.6 µs, Phase 3 ladder A).
+  - A concurrent encoder with a buffer barrier before every dispatch: +0.28 ms per step at 4K, +0.30 at 32K, against serial.
+  - Barriers only on the decode chain's true dependencies (10 per layer): +0.15 ms per step at both depths.
+  - A barrier costs more than the serial encoder's own drain: 2.67 against 2.16 µs, measured on one-threadgroup dispatches.
+  - Decode's only independent work (k and v beside q, RoPE k beside RoPE q) doesn't make up the difference. Switching pipelines on every dispatch costs nothing measurable.
+- Consequence:
+  - The DynamisGPU concurrent-encoding prototype is dropped for Phase 3, with no ABI change (the maintainer, 2026-12-14). Revisit in Phase 7, where batching creates independent work.
+  - The dispatch lever is removal by fusion only, starting with RoPE and the KV write folded into the q|k|v epilogue, bit-identical.
+- Record: `phase3/morning-2026-12-14.md` (section 3), `phase3/item1-window-2026-12-14/`, the harness `phase3/dispatch-bw/`.
+
+### 2026-12-14: A trace's recorded kernel durations miss part of each kernel; MLX's 32K attention is level with ours, not faster (assumption disproved)
+- Evidence:
+  - In Metal System Trace's shader timeline, MLX's first attention pass has a recorded duration of 259.6 µs (median, 32K). Its dependent second pass starts 301.5 µs after the first pass starts. Ten percent of the recorded durations would imply 592 GB/s, above the M4 Max's 546 GB/s theoretical peak.
+  - Measured from a kernel's start to its dependent successor's start: ours 296.8 µs, llama.cpp 286.0, MLX 301.5.
+  - MLX reads the same KV bytes: FP16, 8 KV heads × 128, every key, no window, mask or quantized cache.
+  - The recorded durations also come in 1.29 µs steps.
+- Consequence:
+  - Kernel-time comparisons between engines from traces use the start-to-dependent-start basis, or standalone unprofiled timings on one basis.
+  - Phase 3's "time outside kernels" figures (ours 1.2–1.5 ms, llama.cpp ~0.3, MLX ~0.05) were on mixed bases and are superseded by the entry above.
+- Record: `phase3/morning-2026-12-14.md` (section 2), `phase3/trace-32k-2026-12-13/`.
+
+### 2026-12-14: The GPU's peak read bandwidth is ~526 GB/s; the 498.7 GB/s floor (MLX's 4 GiB sum) understates it by ~5% (gate unchanged)
+- Evidence: read kernels timed by command-buffer timestamps, display off, 3 rounds.
+  - The fastest pattern reached 525.7 GB/s median (max 526.9): four 16-byte loads in flight per thread, a small contiguous block per threadgroup (20,480 groups × 256 threads), over 128 MiB cold buffers. That is 96% of the 546 GB/s theoretical peak.
+  - MLX's 4 GiB sum measured 502–505 GB/s the same morning (Phase 1: 498.7).
+  - Wider loads, more loads in flight and two buffers all stayed at 493–512. Address locality decides it: the same kernel over 4 GiB, with 210 KB per group, gave 500.
+- Consequence:
+  - Recorded only; the floor and gate stay at 498.7 (the maintainer, 2026-12-14).
+  - Percent-of-floor figures overstate efficiency by ~5% against the measured peak. At 526: the fused up+gate GEMV runs at 92%, the head at 84%.
+- Record: `phase3/morning-2026-12-14.md` (section 4), `phase3/item1-window-2026-12-14/`.
+
 ### 2026-12-13: Split-K attention loses bit reproducibility when the split count follows load; C2.4's plan depends on the key count only (design rationale)
 - Evidence:
   - Flash-decoding splits a query's keys into chunks, attends to each in parallel and then combines the partial results. The combine is a floating-point reduction, so its result depends on the split count.
