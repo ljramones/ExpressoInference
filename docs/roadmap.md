@@ -496,9 +496,9 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - The receipt holds:
       - the engine and contract versions, and the numeric mode;
       - the kernel bundle (DynamisMLKernels version and shader manifest digest) and the DynamisGPU version;
-      - the model, tokenizer and chat-template digests;
+      - the model, tokenizer and chat-template digests, and digests of the prompt and output tokens (for verification; the receipt does not carry the tokens);
       - the effective sampling settings after defaults;
-      - execution details: capacity, prefill chunking, pipelining, the fast routes taken, the device fingerprint, and the macOS version and build.
+      - execution details: capacity, prefill chunking, pipelining, the settings that select the fast routes (DMK version, shader manifest, `dynamismlkernels.*` switches), the device fingerprint, and the macOS version and build. Per-dispatch kernel-route names come later, through a small DMK query API.
   - **Inspection and memory estimate (1).** A public API reports weights, KV per position, scratch and peak memory without opening the GPU.
   - **Confirmed release (6).** Closing a session, after completion, an error or cancellation, returns once its GPU work has retired and its pages are back in the pool.
   - **Capability and version discovery (7).** A typed `capabilities()` names the engine and contract versions and which of the features above are present. Barista no longer needs `javap`.
@@ -511,7 +511,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Bits:** incremental output equals `generate()`'s tokens, bit for bit, in both numeric modes. The four frozen captures are unchanged.
   - **Cancellation:** at several prefill and decode points, it leaks no pages (`kvUsage` back to baseline), and the session is byte-identical to an unpipelined run stopped at the same point.
   - **Committed text:** the concatenated segments equal the final decoded text, byte for byte. Tests cover split UTF-8, stop strings across segments, and a stalled consumer.
-  - **Receipt:** replaying from the receipt alone reproduces the tokens bit for bit.
+  - **Receipt:** replaying from the receipt plus the original input reproduces the tokens bit for bit, and the prompt digest verifies the input (this matches Barista's design).
   - **Inspection:** the peak estimate is never below the measured peak at 4K and 32K in either numeric mode. Inspection opens no GPU resources.
   - **Release and discovery:** after completion, error and cancellation, the page count returns to baseline. `capabilities()` reports exactly the features present.
 - **Size (relative):** S.
