@@ -2,6 +2,17 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
+### 2026-12-13: Split-K attention loses bit reproducibility when the split count follows load; C2.4's plan depends on the key count only (design rationale)
+- Evidence:
+  - Flash-decoding splits a query's keys into chunks, attends to each in parallel and then combines the partial results. The combine is a floating-point reduction, so its result depends on the split count.
+  - Engines that choose the split count from load or batch size give a request different bits depending on what else runs.
+  - C2.4 fixes its partition plan as a function of the key count only (32·NSG streams), so a key count always gives the same splits and the same combine order.
+  - Prompted by an external FP32 decode-attention baseline on an RTX 4060 (one block per head, 32 heads, ~33 GB/s of 272; the maintainer, 2026-12-12).
+- Consequence:
+  - It is the concrete example of what deterministic means for an engine in `docs/why-expresso.md`, section 5.
+  - It is why the short-context C2.4 candidate (more splits at 2K–4K, entry below) is a versioned plan change under Rule A, not a tuning knob.
+- Record: contract v2, C2.4; Phase 3 design note, sections 8a and 9.
+
 ### 2026-12-13: The 16K slow-step bursts are a GPU clock transient, not a C2.4 boundary (hypothesis disproved)
 - Evidence:
   - The 2b depth sweep missed its straight-line fit at 16K (+2.60%) on bursts of slow steps: 23–32 of 512 per 16K run, about 29 ms instead of 18.

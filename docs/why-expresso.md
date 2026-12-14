@@ -79,6 +79,8 @@ The core guarantee: **same model file, same prompt, same seed → same bits**, o
 
 **How it is enforced: a numerical contract.** Instead of letting each kernel pick whatever summation order is fastest, the project writes the order down. For each operation the contract specifies how sums are split, in what sequence partial results are combined, and where values are rounded. Each operation also has a **CPU twin**: a plain, slow reference implementation of exactly that order. Kernels in modes that promise cross-device identity must match their twin bit for bit, on every backend.
 
+**A concrete example: splitting attention.** To choose each new token, the model compares it with every earlier token, and over a long context that is most of the work. A common speed-up, called split-K or flash-decoding, cuts the earlier tokens into chunks, processes the chunks in parallel, and then combines the partial results. That combining step is a floating-point sum, so its result depends on how many chunks there were. Many engines pick the number of chunks from how busy the GPU is or how many requests share the batch, so the same request can come out with different bits depending on what else is running. ExpressoInference's contract fixes the split plan from the context length alone: the same request always splits the same way and combines in the same order, whatever else the engine is doing. Changing the plan, even to make it faster, means a new version of the contract.
+
 The tests are designed to be hard to fool:
 
 - **Conformance on three GPU backends:** Apple Metal, MoltenVK (Vulkan on Mac), and lavapipe (a software Vulkan GPU used in CI). Wherever the contract fixes the order, kernels must match their CPU twin bit for bit.
