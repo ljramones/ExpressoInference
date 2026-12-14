@@ -719,11 +719,15 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - a measured reduction in host memory footprint and in cold-start latency;
   - no duplicated algorithms or kernels;
   - JVM and native builds from one source tree.
-- **Cold start, measured in parts:**
-  - JVM start;
-  - Metal pipeline compilation from MSL source (precompiled shaders are their own, earlier item; see "Precompiled Metal
-    shaders" below);
-  - weight residency.
+- **Cold start, measured in parts and optimized:**
+  - **Measured:**
+    - JVM start;
+    - Metal pipeline compilation from MSL source (precompiled shaders are their own, earlier item; see "Precompiled Metal
+      shaders" below);
+    - weight residency.
+  - **Optimization items (2026-12-14), not only measurements:**
+    - **Model loading:** memory-mapped weights.
+    - **Memory residency:** controlled prefetch and initialization.
 - **Early, not in Phase 13 (13·S):**
   - **A feasibility spike after Phase 5** (size S).
   - **A CI smoke job on every change,** keeping the code Native-Image-compatible through Phases 6–12.
