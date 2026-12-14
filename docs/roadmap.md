@@ -26,6 +26,7 @@ and carry no time estimate; the README's dates are projections from the pace so 
 | 12 | Hybrid linear attention: Qwen3.5, Qwen3-Next (added 2026-12-11) | 6 (dense hybrids); 10 (MoE hybrids) | L |
 | 13 | Native compilation and deployment: GraalVM Native Image (added 2026-12-14) | 5, 5b; the feasibility spike 13·S | L (to be confirmed at Phase 5's gate, from the spike) |
 | 13·S | Native Image feasibility spike, and a CI native-image smoke job kept through Phases 6–12 (added 2026-12-14) | 5 | S |
+| PM | Precompiled Metal shaders (metallibs / binary archives), independent of GraalVM (added 2026-12-14) | — (earlier than 13; any time) | S (proposed) |
 | LC | Long context: quantized KV cache, opt-in (added 2026-12-11) | 7 (or earlier: an open decision for Phase 5's gate) | M |
 | QT | Track: quant-type coverage, cross-cutting (added 2026-12-11) | per format | per format |
 | — | Deferred: CUDA / DGX Spark; MLA; dynamic sparse attention | — | prerequisites only |
@@ -688,6 +689,9 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **13.5 A C-compatible shared library** (`@CEntryPoint`) and its public ABI.
   - **13.6 A containerized inference service,** with Phase 5b's server.
   - **13.7 Cross-platform build and distribution.**
+    - **Packaging:** a self-contained distribution first.
+    - A literal single-file executable remains an objective until the native libraries and shader resources are
+      qualified.
   - **13.8 Numerical and performance qualification** (below).
 - **Metadata ownership:** each library owns its Native Image metadata, shipped in its jar under
   `META-INF/native-image/...`:
@@ -717,7 +721,8 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - JVM and native builds from one source tree.
 - **Cold start, measured in parts:**
   - JVM start;
-  - Metal pipeline compilation from MSL source;
+  - Metal pipeline compilation from MSL source (precompiled shaders are their own, earlier item; see "Precompiled Metal
+    shaders" below);
   - weight residency.
 - **Early, not in Phase 13 (13·S):**
   - **A feasibility spike after Phase 5** (size S).
@@ -733,6 +738,18 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - run with no JVM installed.
 - **Size (relative):** L. Eight milestones, a public C ABI and cross-platform distribution; to be confirmed at Phase 5's
   gate, from the spike.
+
+### Precompiled Metal shaders (added 2026-12-14; independent of GraalVM, earlier than Phase 13)
+
+- **What:** precompiled metallibs (Metal binary archives) for the shipped kernels, in place of compiling MSL at run time.
+  Both HotSpot and Native Image builds use them.
+- **Why:** Metal pipeline compilation is part of cold start (see Phase 13). The item doesn't wait for GraalVM.
+- **Requirement:**
+  - results byte-identical between runtime-compiled and precompiled shaders;
+  - the offline compile reproduces DynamisGPU's runtime compile options exactly: safe math, fp contract off, precise
+    math functions.
+- **Gate:** the four frozen captures.
+- **Size (relative):** S (proposed).
 
 ### Long context: quantized KV cache, opt-in (added 2026-12-11; after Phase 7 unless Phase 5's gate moves it earlier)
 
