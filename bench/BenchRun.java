@@ -215,9 +215,24 @@ public final class BenchRun {
                 if (profile && generationCycles > 0) {
                     session.truncate(depth - 1);
                     model.profileDispatches(true);
+                    long profiledStart = System.nanoTime();
                     session.generate(new int[]{ids[depth - 1]}, decode, 0.7, 16998L);
+                    long profiledWall = System.nanoTime() - profiledStart;
                     model.profileDispatches(false);
                     var steps = session.lastGeneration().stepDispatches();
+                    // Phase 3 (the maintainer, 2026-12-14, item 1): the instrumentation cost, profiled against unprofiled
+                    // for the same arm. The profiled cycle's wall time and each step's gap and GPU time, as generation-steps.csv.
+                    try (var ps = Files.newBufferedWriter(out.resolve("generation-profile-steps.csv"))) {
+                        var timing = session.lastGeneration();
+                        long[] gapNs = timing.interTokenNs(), gpuNs = timing.stepGpuNs();
+                        ps.write("# wall_ns " + profiledWall + ", tokens " + gpuNs.length + "\n");
+                        ps.write("index,keys,gap_ns,gpu_ns,dispatch_gpu_ns\n");
+                        for (int i = 0; i < gpuNs.length; i++) {
+                            long sum = 0;
+                            if (i < steps.size()) for (var d : steps.get(i)) sum += d.gpuNs();
+                            ps.write(i + "," + (depth + i) + "," + (i == 0 ? -1 : gapNs[i - 1]) + "," + gpuNs[i] + "," + sum + "\n");
+                        }
+                    }
                     var totals = new TreeMap<String, long[]>();
                     for (var step : steps)
                         for (var d : step) {
