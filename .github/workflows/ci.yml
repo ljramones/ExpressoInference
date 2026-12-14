@@ -51,6 +51,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+      # An unset variable would make the real-checkpoint hardware tests skip (-Dnnjava.test.gguf empty) and the job pass.
+      - name: Require the checkpoint and the fixtures
+        run: |
+          if [ -z "$GGUF" ] || [ ! -f "$GGUF" ]; then echo "::error::EXPRESSO_GGUF is unset or not a file: '$GGUF'"; exit 1; fi
+          if [ -z "$FIXTURES" ] || [ ! -d "$FIXTURES" ]; then echo "::error::EXPRESSO_FIXTURES is unset or not a directory: '$FIXTURES'"; exit 1; fi
       - name: Install the verified runtime bundles
         run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
       - name: Build DynamisMLKernels at the pinned commit (Phase 2b; Java only, shader manifest = 0.2.0's)

@@ -22,11 +22,21 @@ def benchmark_lock():
         return
 
     # A read-only descriptor supports flock. Separate runner accounts only need read access.
-    try:
-        fd = os.open(LOCK_PATH, os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o444)
-        os.fchmod(fd, 0o444)
-    except FileExistsError:
-        fd = os.open(LOCK_PATH, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as lock:
+    while True:
+        try:
+            fd = os.open(LOCK_PATH, os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o444)
+            os.fchmod(fd, 0o444)
+        except FileExistsError:
+            fd = os.open(LOCK_PATH, os.O_RDONLY | os.O_NOFOLLOW)
+        lock = os.fdopen(fd, "rb")
         fcntl.flock(fd, fcntl.LOCK_EX)
+        # The path must still name the inode just locked. If the file was removed or replaced while this process
+        # waited, a newcomer may hold the new file's lock at the same time: retry on the current file.
+        try:
+            if os.path.samestat(os.fstat(fd), os.stat(LOCK_PATH, follow_symlinks=False)):
+                break
+        except FileNotFoundError:
+            pass
+        lock.close()
+    with lock:
         yield lock.fileno()
