@@ -334,6 +334,71 @@ final class MetalGraph implements AutoCloseable {
         up=activation(F); gate=activation(F);
         if (decodeAttention != null) decodePartials = buffer(decodeAttention.partialsBytes(H, C24_ROWS, HD));
         if (pipelineGenerate) embeddingTable();
+        if (!"false".equals(System.getProperty(EAGER_PIPELINES_PROPERTY))) prepareDecodePipelines();
+    }
+
+    /**
+     * Phase 3, eager pipelines: {@code -Dexpresso.eagerPipelines=false} leaves the decode pipelines to their first use, as
+     * before (an arm can compare the two within one jar); on by default. Read when the graph is created.
+     */
+    static final String EAGER_PIPELINES_PROPERTY = "expresso.eagerPipelines";
+
+    /**
+     * Phase 3, eager pipelines: creates at load every pipeline a single-row decode step dispatches, so no decode step
+     * compiles one (DynamisMLKernels creates its GEMV and C2.4 pipelines on first use, so a fresh process's first decode
+     * step, and the first step of each new C2.4 NSG class, paid for them). It walks {@link #layer} and the vocab head for one
+     * row with the step's own buffers, so each kernel picks the route the step takes; nothing is recorded or submitted, and
+     * no dispatch, buffer or result changes. The norms, RoPE, the KV write, the fallback RopeKv, the sampler and the
+     * embedding gather compile when they are created, above.
+     */
+    private void prepareDecodePipelines() {
+        // the fold's route doesn't depend on the sequence or the position: an empty sequence (no pages) stands in for the step's
+        try (var probe = foldMode == Fold.FOLD ? cache.newSequence() : null) {
+            for (int i = 0; i < layers.length; i++) {
+                Layer b = layers[i];
+                GpuBuffer in = i % 2 == 0 ? x0 : x1, out = i % 2 == 0 ? x1 : x0;
+                var target = probe == null ? null : new RopeKv.Target(positions, ropeTable, freq, Rope.Layout.INTERLEAVED, qr, cache, i, probe, 0);
+                // the q|k|v routes in layer()'s order
+                if (qkvNorm && capture == null && quant.supportsPackedQkv()) {
+                    quant.preparePackedQkvNorm(b.q.shape, b.k.shape, b.v.shape);
+                } else if (singleRowQkv[i] && quant.supportsPackedQkv()) {
+                    quant.preparePackedQkv(b.q.shape, b.k.shape, b.v.shape);
+                } else if (target != null && !singleRowQkv[i] && folds(b, target)) {
+                    if (b.qkv != null) {
+                        quant.prepareRopeKv(norm, b.qkv.shape, b.qkv.data, QKV_ROWS, target);
+                    } else {
+                        quant.prepareRopeKv(norm, b.q.shape, b.q.data, Q_ROWS, target);
+                        quant.prepareRopeKv(norm, b.k.shape, b.k.data, K_ROWS, target);
+                        quant.prepareRopeKv(norm, b.v.shape, b.v.data, V_ROWS, target);
+                    }
+                } else if (b.qkv != null) {
+                    prepareProjection(norm, b.qkv, qkv, Epilogue.NONE, null);
+                } else {
+                    prepareProjection(norm, b.q, q, Epilogue.NONE, null);
+                    prepareProjection(norm, b.k, k, Epilogue.NONE, null);
+                    prepareProjection(norm, b.v, v, Epilogue.NONE, null);
+                }
+                prepareProjection(tokenOutput, b.o, mid, Epilogue.NONE.withResidual(), in);
+                // tryFusedUpGate's route; where it refuses (UNSUPPORTED), the separate up and gate
+                if (!fusedUpGateAvailable || quant.algorithm(FFN_DECODE, b.up.shape) != QuantizedGemm.Algorithm.SKINNY
+                        || !quant.prepareFusedQ4kUpGate()) {
+                    prepareProjection(norm, b.up, up, Epilogue.NONE, null);
+                    prepareProjection(norm, b.gate, gate, Epilogue.NONE.withActivation(Epilogue.Activation.SILU).withGate(), null);
+                }
+                prepareProjection(gate, b.down, out, Epilogue.NONE.withResidual(), mid);
+            }
+        }
+        // C2.4: every NSG class a one-row pass can take, so no key count compiles one mid-generation
+        if (decodeAttention != null) decodeAttention.prepare(HD, 1);
+        prepareProjection(norm, head, logits, Epilogue.NONE, null);   // the head over a draw's one row
+    }
+
+    /** Creates the pipeline {@link #project} dispatches for one row of {@code w}. */
+    private void prepareProjection(GpuBuffer in, Weight w, GpuBuffer out, Epilogue ep, GpuBuffer residual) {
+        var shape = GemmF16.Shape.ofTransposedB(1, w.shape.rows(), w.shape.cols(), 1, 0);
+        var gemm = w == head ? headGemm : quant;
+        if (w != head && quant.algorithm(shape, w.shape()) != QuantizedGemm.Algorithm.SKINNY) gemm = skinny;
+        gemm.prepare(in, w.shape, w.data, out, shape, ep, residual);
     }
 
     /** C2.4 decode attention unless {@value #ATTENTION_PROPERTY} is f16 (null), or the device lacks it by default. */
