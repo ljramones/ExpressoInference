@@ -24,6 +24,8 @@ and carry no time estimate; the README's dates are projections from the pace so 
 | 10 | MoE: Qwen3-30B-A3B, then Mixtral | 6, 7 | L |
 | 11 | gpt-oss (added 2026-12-11) | 10 | L |
 | 12 | Hybrid linear attention: Qwen3.5, Qwen3-Next (added 2026-12-11) | 6 (dense hybrids); 10 (MoE hybrids) | L |
+| 13 | Native compilation and deployment: GraalVM Native Image (added 2026-12-14) | 5, 5b; the feasibility spike 13·S | L (proposed) |
+| 13·S | Native Image feasibility spike, and a CI native-image smoke job kept through Phases 6–12 (added 2026-12-14) | 5 | S |
 | LC | Long context: quantized KV cache, opt-in (added 2026-12-11) | 7 (or earlier: an open decision for Phase 5's gate) | M |
 | QT | Track: quant-type coverage, cross-cutting (added 2026-12-11) | per format | per format |
 | — | Deferred: CUDA / DGX Spark; MLA; dynamic sparse attention | — | prerequisites only |
@@ -666,6 +668,44 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - gated attention.
 - **Exit gate (2026-12-11):** Phase 11's gate. It first needs this phase's fixed-order rule for the recurrent state update (the contract item above); without it, "bit-identical solo and batched" means nothing for the recurrent state.
 - **Size (relative):** L.
+
+### Phase 13: Native compilation and deployment, GraalVM Native Image (added 2026-12-14)
+
+- **Goal:** ExpressoInference as a native executable and a C-compatible shared library, with no separate JVM, built from
+  the same source tree as the JVM build.
+- **Depends on:** 5 and 5b (13.6 packages Phase 5b's server), and the feasibility spike 13·S below.
+- **Milestones:**
+  - **13.1 Compatibility assessment across all dependencies:** DynamisGPU's FFM bridge, LWJGL/JNI for Vulkan, and the
+    Vector API in the CPU paths.
+  - **13.2 FFM and native libraries:** FFM registration (`--enable-native-access`) and native library loading.
+  - **13.3 AOT compilation** of ExpressoInference.
+  - **13.4 A standalone native executable.**
+  - **13.5 A C-compatible shared library** (`@CEntryPoint`) and its public ABI.
+  - **13.6 A containerized inference service,** with Phase 5b's server.
+  - **13.7 Cross-platform build and distribution.**
+  - **13.8 Numerical and performance qualification.**
+- **Exit gate:**
+  - byte-identical to the JVM reference captures;
+  - no separate JVM required;
+  - ≥ 98% of the JVM's sustained throughput;
+  - a measured reduction in host memory footprint and in cold-start latency;
+  - no duplicated algorithms or kernels;
+  - JVM and native builds from one source tree.
+- **Also in the phase:**
+  - **Cold start, measured in parts:**
+    - JVM start;
+    - Metal pipeline compilation from MSL source;
+    - weight residency.
+
+    Precompiled metallibs (Metal binary archives) for the shipped kernels are an early item; HotSpot can use them too.
+  - **Startup comparison:** Native Image against JDK 25's AOT cache on HotSpot.
+  - **PGO:** profile-guided optimization is an Oracle GraalVM feature. Record the license choice (Oracle GraalVM or
+    Community) before depending on it.
+- **Early, not in Phase 13 (13·S):**
+  - a feasibility spike after Phase 5 (size S);
+  - a CI job that builds a native-image smoke test on every change, keeping the code Native-Image-compatible through
+    Phases 6–12.
+- **Size (relative):** L (proposed; confirm at Phase 5's gate, from the spike).
 
 ### Long context: quantized KV cache, opt-in (added 2026-12-11; after Phase 7 unless Phase 5's gate moves it earlier)
 
