@@ -266,7 +266,8 @@ final class MetalGraph implements AutoCloseable {
                     weight(b+"attn_q.weight",D,D), weight(b+"attn_k.weight",KD,D), weight(b+"attn_v.weight",KD,D),
                     weight(b+"attn_output.weight",D,D), weight(b+"ffn_up.weight",F,D), weight(b+"ffn_gate.weight",F,D),
                     weight(b+"ffn_down.weight",D,F), fusedQkv(b));
-            singleRowQkv[i] = qkvSingle && ("true".equals(qkvSingleMode) || file.sameType(b+"attn_q.weight", b+"attn_k.weight", b+"attn_v.weight"));
+            boolean sameType = file.sameType(b+"attn_q.weight", b+"attn_k.weight", b+"attn_v.weight");
+            singleRowQkv[i] = qkvSingle && ("true".equals(qkvSingleMode) || ("q4v".equals(qkvSingleMode) ? sameType : !sameType));
         }
         finalNorm=vector("output_norm.weight");
         head=weight("output.weight",VOCAB,D);
@@ -363,10 +364,12 @@ final class MetalGraph implements AutoCloseable {
      * Phase 3: the single-row q|k|v kernel. {@value #QKV_SINGLE_PROPERTY}=true: every layer, both v formats;
      * {@code =q4v}: only the layers whose q, k and v share a format (the prototype's 16), so a ladder can split the
      * kernel's speed (prototype to q4v) from its coverage (q4v to true), as the maintainer asked on 2026-12-13.
+     * {@code =q6v}: only the 16 layers with a Q6_K v; with {@value #FUSED_QKV_PROPERTY}=true the other 16 run the fused
+     * prototype, the combination ladder B implied (the maintainer, 2026-12-13 19:50).
      */
     static final String QKV_SINGLE_PROPERTY = "expresso.qkvSingle";
     private final String qkvSingleMode = System.getProperty(QKV_SINGLE_PROPERTY, "false");
-    private final boolean qkvSingle = "true".equals(qkvSingleMode) || "q4v".equals(qkvSingleMode);
+    private final boolean qkvSingle = "true".equals(qkvSingleMode) || "q4v".equals(qkvSingleMode) || "q6v".equals(qkvSingleMode);
     /** Per layer: whether its single-row decode step uses the single-row q|k|v kernel. */
     private final boolean[] singleRowQkv = new boolean[32];
     /** Layers on the single-row q|k|v kernel (0 unless {@value #QKV_SINGLE_PROPERTY} is set). */

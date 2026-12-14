@@ -103,6 +103,24 @@ class QkvFusionHardwareTest {
         }
     }
 
+    /** The combination (2026-12-13 19:50): the fused prototype on the 16 Q4_K-v layers, the single-row kernel on the 16 Q6_K-v. */
+    @Test void fusedPlusSingleRowOnQ6vLayersIsBitIdenticalToUnfused() throws Exception {
+        var file = Path.of(System.getProperty("nnjava.test.gguf"));
+        for (var mode : LlamaModel.NumericMode.values()) {
+            var plain = decode(file, mode, false, new int[1]);
+            System.setProperty(MetalGraph.FUSED_QKV_PROPERTY, "true");
+            List<float[]> combined;
+            try {
+                combined = decodeSingle(file, mode, MetalGraph.QKV_SINGLE_PROPERTY, "q6v", "qgemm.qkv.q6v", 16);
+            } finally {
+                System.clearProperty(MetalGraph.FUSED_QKV_PROPERTY);
+            }
+            for (int i = 0; i < plain.size(); i++) assertArrayEquals(plain.get(i), combined.get(i), mode + ": decode step " + i);
+            System.out.printf("fused (q4v layers) + single-row (q6v layers) %s: 16 + 16 layers; %d decode steps bit-identical to unfused%n",
+                    mode, plain.size());
+        }
+    }
+
     @Test void fusedQkvDecodeIsBitIdenticalToUnfused() throws Exception {
         var file = Path.of(System.getProperty("nnjava.test.gguf"));
         for (var mode : LlamaModel.NumericMode.values()) {
