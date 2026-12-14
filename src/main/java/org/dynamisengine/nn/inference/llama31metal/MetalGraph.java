@@ -137,6 +137,20 @@ final class MetalGraph implements AutoCloseable {
      * host does (checked byte for byte for every token id). On unless {@code -Dexpresso.pipeline=false}.
      */
     private boolean pipelineGenerate = !"false".equals(System.getProperty("expresso.pipeline"));
+    /**
+     * Test hook for the sampler race (phase3/sampler-race-2026-12-14.md), {@code -Dexpresso.test.retirementWindow=true},
+     * read when the graph is created. On: every step's command buffer also signals {@link #stepFence} at its end, and a
+     * device-token step (a pipelined step, encoded while the previous one runs) spins on that fence before encoding its
+     * draw, reading only the fence's value (no runtime poll, so nothing is retired meanwhile), until the step in flight
+     * has signalled. The draw's sampler slot is then chosen inside the window where the step in flight is past its fences
+     * but not yet retired. Off (the default): no fence, no signal, no wait, every command buffer as without the hook. On,
+     * each command buffer gets one more end-of-buffer signal (no dispatch, no change of order), and tokens and KV are
+     * unchanged (C2.7 keys a draw on its logits, settings and position only).
+     */
+    private final boolean retirementWindow = Boolean.getBoolean("expresso.test.retirementWindow");
+    private GpuFence stepFence;   // the hook's end-of-step fence; null when off
+    private long stepSignal;      // the value the last submitted step signalled
+    private long windowWaits;     // device-token steps that waited for the step in flight to signal
     private Embedding embedding;
     private Embedding.Table embedTable;
     private GpuBuffer embedBuffer;
@@ -279,6 +293,7 @@ final class MetalGraph implements AutoCloseable {
         prefillAttention = fastExact ? null : prefillAttention(device);
         sampler = Sampler.create(device);
         if (foldMode == Fold.FALLBACK) ropeKv = RopeKv.create(device);
+        if (retirementWindow) stepFence = device.fence();
         if (initialTokens < 1 || initialTokens > capacity) throw new IllegalArgumentException("initial tokens outside 1.." + capacity);
         maxPages = ceilingBytes == Long.MAX_VALUE ? Math.ceilDiv(capacity, PAGE) : Math.toIntExact(ceilingBytes / PAGE_BYTES);
         if (maxPages < Math.ceilDiv(initialTokens, PAGE)) throw new IllegalArgumentException("the KV ceiling is below the initial pools");
@@ -786,6 +801,28 @@ final class MetalGraph implements AutoCloseable {
         try (pending) { complete(pending, false); }
     }
 
+    /**
+     * The retirement-window hook's wait ({@link #retirementWindow}): spins until the last submitted step has signalled
+     * its end-of-step fence. It reads the fence's value only, never polls the runtime, so the step in flight isn't
+     * retired meanwhile. Fails closed if the step doesn't signal within {@link #TIMEOUT}.
+     */
+    private void awaitStepInFlight() {
+        long target = stepSignal;
+        if (target == 0) return;   // nothing submitted yet
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        while (stepFence.value() < target) {
+            if (System.nanoTime() - deadline > 0) throw new IllegalStateException("the step in flight did not signal within " + TIMEOUT);
+            Thread.onSpinWait();
+        }
+        windowWaits++;
+    }
+
+    /** Test hook: the sampler's ring counters (the sampler race, 2026-12-14). */
+    Sampler.RingStats samplerRing() { return sampler.ringStats(); }
+
+    /** Test hook: device-token steps that waited for the step in flight to signal (0 unless the retirement-window hook is on). */
+    long retirementWindowWaits() { return windowWaits; }
+
     /** Whether {@code rows} more positions of {@code seq} need a pool growth (1R rule 1: drain the pipeline first). */
     boolean growthPending(PagedKvCache.Sequence seq, int rows) {
         return cache.pagesNeeded(seq, rows) > cache.stats().free();
@@ -899,12 +936,16 @@ final class MetalGraph implements AutoCloseable {
                         elementwise.binary(e, org.dynamisengine.gpu.kernels.Elementwise.Binary.ADD, logits, view, logitBias, view, biased, view);
                         from = biased;
                     }
+                    if (stepFence != null && deviceToken) awaitStepInFlight();
                     sampler.encode(e, from, token, Sampler.Shape.of(1, VOCAB), List.of(new Sampler.Draw(draw, position)));
                     try (var t = token.slice(0, 4)) { drawn = e.download(t); }
                 }
             }
+            long signal = stepSignal + 1;
+            if (stepFence != null) e.signal(stepFence, signal);   // after the sampler's own signal: the last command
             var submission = device.queue().submit(e);
             submitted = true;
+            if (stepFence != null) stepSignal = signal;
             return new Pending(e, submission, reads, drawn, finiteRead, bias, uploadBias, profiled, count, outputs.length, started);
         } finally {
             if (!submitted) e.close();
@@ -938,6 +979,7 @@ final class MetalGraph implements AutoCloseable {
         if (prefillAttention != null) prefillAttention.close();
         sampler.close();
         if (ropeKv != null) ropeKv.close();
+        if (stepFence != null) stepFence.close();
         if (embedding != null) embedding.close();
         cache.close(); attention.close(); quant.close(); skinny.close(); headGemm.close(); headSkinny.close(); elementwise.close(); reduce.close(); cast.close(); rope.close(); norms.close();
         for (var b:buffers.reversed()) b.close();
