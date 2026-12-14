@@ -370,17 +370,21 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - any change in reduction order (8–16 lanes per row moved to Phase 2a);
   - new models;
   - batching.
-- **Exit gate:**
-  - **Bits:** outputs byte-identical to the Phase 2a capture at 4K and 32K, for 1–16 rows.
-  - **Shape parameters:** each specialization is byte-equal to its generic kernel on 8B shapes, and the generic kernels pass on the 1B, 3B and 70B shapes.
-  - **Speed (2026-12-11): decode at ≥ 85% of our own memory floor**, which is what MLX measures (85–86% of its floor): **≥ 82 tok/s at 4K and ≥ 47.5 tok/s at 32K** on Llama 3.1 8B Q4_K_M, cooled, with the 32K figure under the 32K protocol and the same campaign rules. Sustained numbers are reported.
-    - **Intermediate checkpoint:** llama.cpp parity, ≥ 78 tok/s at 4K and ≥ 45 tok/s at 32K (the original gate, set before MLX and Magnitude were measured).
-    - **Measured on the shipped defaults (2026-12-11):** the engine as W5 ships it, with no opt-in flags.
-    - **Against PR #5's floors:** 80.7% and 80.5%.
-    - **llama.cpp in the same record:** 78.4 and 47.3 tok/s.
-    - **Fallback:** if the order-preserving work lands short, Phase 3 passes at its measured figure, provided it is ≥ 75 tok/s at 4K, and publishes that figure.
-  - **Launches:** ≤ 7 dispatches per layer.
-  - **Load:** a warm load takes ≤ 3 s from the repack cache.
+- **Exit gate** (reconciled with the Phase 3 gate checklist; the maintainer, 2026-12-14):
+  - **Bits:** outputs byte-identical to the four frozen captures (4K and 32K, default and fast-exact modes). Bit-identity for 1–16 rows is rerun on the integrated build: 2b's PackedRowsHardwareTest, plus the fork and append gates where cheap.
+  - **Shape parameters:** each specialization is byte-equal to its generic kernel on 8B shapes. The 1B, 3B and 70B shapes are a conformance-only gate item: synthetic weights at those shapes, fast routes and their fallbacks, both numeric modes, run between timing windows.
+  - **Speed:** the registered qualification decides it, under the pre-registered method and protocol (llama.cpp and MLX in the same session, fresh process per run, N = 15 per engine per depth). Phase 3 closes at the highest tier reached:
+
+    | Depth | Tier 1 | Tier 2 | Tier 3 |
+    |---|---|---|---|
+    | 4K | 82 tok/s | 78 | 75 |
+    | 32K (the same % of floor) | 47.5 tok/s (85%) | 45.3 (81%) | 43.4 (77.6%) |
+
+    - If tier 1 isn't reached at either depth, MLX parity is carried forward as a named target with its candidate list.
+    - The fast-exact mode stays within 15% of default on decode (D8), measured in the same qualification.
+    - The earlier speed lines (≥ 82 / ≥ 47.5 at ≥ 85% of floor; the llama.cpp checkpoint ≥ 78 / ≥ 45; the ≥ 75 fallback) are superseded by this table.
+  - **Launches:** reported, not a gate item. About 8 dispatches per layer today; after pipelining, each launch costs about 2–4 µs.
+  - **Load:** a warm load from the repack cache is measured at the gate against ≤ 3 s. If it misses, it is carried forward to the precompiled-shader item.
 - **Risks:**
   - **The speed bar may still be missed.** With lanes per row moved into 2a, there's no structural cap, but the appendix's estimates overlap. The written fallback applies.
   - **Concurrent encoders** need new DynamisGPU API (a 2.x minor release) and careful hazard tracking.
@@ -487,7 +491,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - Text is stop-safe. Split UTF-8 and possible stop-string prefixes are held back until settled, and a stop string is never emitted.
     - A slow consumer slows delivery only. It never changes the GPU work or the tokens.
   - **Cooperative cancellation (4).** Cancellation takes effect at a step boundary and reuses the stop-token path: the ahead step is discarded and its KV truncated. The session is then byte-identical to an unpipelined run stopped at the same point. During prefill, it is observed between chunks.
-  - **Finish reason, token counts and the reproducibility receipt (5).**
+  - **Finish reason, token counts and the reproducibility receipt (5).** The receipt is produced for every generation, whether or not metrics are on (the maintainer, 2026-12-14).
     - Finish reason: end token, stop string, length or cancelled. Counts: input and output tokens.
     - The receipt holds:
       - the engine and contract versions, and the numeric mode;
