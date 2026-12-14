@@ -24,6 +24,9 @@ and carry no time estimate; the README's dates are projections from the pace so 
 | 10 | MoE: Qwen3-30B-A3B, then Mixtral | 6, 7 | L |
 | 11 | gpt-oss (added 2026-12-11) | 10 | L |
 | 12 | Hybrid linear attention: Qwen3.5, Qwen3-Next (added 2026-12-11) | 6 (dense hybrids); 10 (MoE hybrids) | L |
+| 13 | Native compilation and deployment: GraalVM Native Image (added 2026-12-14) | 5, 5b; the feasibility spike 13·S | L (to be confirmed at Phase 5's gate, from the spike) |
+| 13·S | Native Image feasibility spike, and a CI native-image smoke job kept through Phases 6–12 (added 2026-12-14) | 5 | S |
+| PM | Precompiled Metal shaders (metallibs / binary archives), independent of GraalVM (added 2026-12-14) | — (earlier than 13; any time) | S (proposed) |
 | LC | Long context: quantized KV cache, opt-in (added 2026-12-11) | 7 (or earlier: an open decision for Phase 5's gate) | M |
 | QT | Track: quant-type coverage, cross-cutting (added 2026-12-11) | per format | per format |
 | — | Deferred: CUDA / DGX Spark; MLA; dynamic sparse attention | — | prerequisites only |
@@ -666,6 +669,91 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - gated attention.
 - **Exit gate (2026-12-11):** Phase 11's gate. It first needs this phase's fixed-order rule for the recurrent state update (the contract item above); without it, "bit-identical solo and batched" means nothing for the recurrent state.
 - **Size (relative):** L.
+
+### Phase 13: Native compilation and deployment, GraalVM Native Image (added 2026-12-14)
+
+- **Goal:** ExpressoInference as a native executable and a C-compatible shared library, with no separate JVM, built from
+  the same source tree as the JVM build.
+- **Depends on:** 5 and 5b (13.6 packages Phase 5b's server), and the feasibility spike 13·S below.
+- **Baseline toolchain:** GraalVM Community Edition. Oracle GraalVM's profile-guided optimization (PGO) is evaluated
+  separately and is optional.
+- **Milestones:**
+  - **13.1 Compatibility assessment across all dependencies:** DynamisGPU's FFM bridge, LWJGL/JNI for Vulkan, and the
+    Vector API in the CPU paths.
+  - **13.2 FFM and native libraries:**
+    - downcall and upcall function descriptors registered in build-time reachability metadata;
+    - `--enable-native-access`;
+    - native library loading.
+  - **13.3 AOT compilation** of ExpressoInference.
+  - **13.4 A standalone native executable.**
+  - **13.5 A C-compatible shared library** (`@CEntryPoint`) and its public ABI.
+  - **13.6 A containerized inference service,** with Phase 5b's server.
+  - **13.7 Cross-platform build and distribution.**
+    - **Packaging:** a self-contained distribution first.
+    - A literal single-file executable remains an objective until the native libraries and shader resources are
+      qualified.
+  - **13.8 Numerical and performance qualification** (below).
+- **Metadata ownership:** each library owns its Native Image metadata, shipped in its jar under
+  `META-INF/native-image/...`:
+  - Vectrix: the Vector API;
+  - DynamisGPU: FFM descriptors, JNI, native resource loading;
+  - DynamisMLKernels: shader resources, kernel registration;
+  - ExpressoInference: model loading, entry points;
+  - NNJavaBridge, where applicable.
+- **Qualification (13.8): three arms** — HotSpot 25, HotSpot 25 with the AOT cache, and Native Image. All three use the
+  same kernels, shader packaging and weight loading. Measured in each arm:
+  - runtime init;
+  - Metal init;
+  - time to model ready;
+  - time to first token;
+  - host memory;
+  - distribution size;
+  - sustained decode and prefill;
+  - numerical equivalence.
+
+  It includes a small model and speculative decoding, where host work weighs more.
+- **Exit gate:**
+  - byte-identical to the JVM reference captures (numerical equivalence is exact);
+  - no separate JVM required;
+  - sustained decode and prefill ≥ 98% of HotSpot's;
+  - a measured reduction in host memory footprint and in cold-start latency;
+  - no duplicated algorithms or kernels;
+  - JVM and native builds from one source tree.
+- **Cold start, measured in parts and optimized:**
+  - **Measured:**
+    - JVM start;
+    - Metal pipeline compilation from MSL source (precompiled shaders are their own, earlier item; see "Precompiled Metal
+      shaders" below);
+    - weight residency.
+  - **Optimization items (2026-12-14), not only measurements:**
+    - **Model loading:** memory-mapped weights.
+    - **Memory residency:** controlled prefetch and initialization.
+- **Early, not in Phase 13 (13·S):**
+  - **A feasibility spike after Phase 5** (size S).
+  - **A CI smoke job on every change,** keeping the code Native-Image-compatible through Phases 6–12.
+  - **The spike and the CI smoke test both build and execute:**
+    - load the DynamisGPU bridge;
+    - create a Metal device and queue;
+    - run a quantized GEMV;
+    - run a Vectrix Vector API operation;
+    - make an FFM upcall;
+    - run an LWJGL Vulkan compute operation;
+    - compare the results with HotSpot;
+    - run with no JVM installed.
+- **Size (relative):** L. Eight milestones, a public C ABI and cross-platform distribution; to be confirmed at Phase 5's
+  gate, from the spike.
+
+### Precompiled Metal shaders (added 2026-12-14; independent of GraalVM, earlier than Phase 13)
+
+- **What:** precompiled metallibs (Metal binary archives) for the shipped kernels, in place of compiling MSL at run time.
+  Both HotSpot and Native Image builds use them.
+- **Why:** Metal pipeline compilation is part of cold start (see Phase 13). The item doesn't wait for GraalVM.
+- **Requirement:**
+  - results byte-identical between runtime-compiled and precompiled shaders;
+  - the offline compile reproduces DynamisGPU's runtime compile options exactly: safe math, fp contract off, precise
+    math functions.
+- **Gate:** the four frozen captures.
+- **Size (relative):** S (proposed).
 
 ### Long context: quantized KV cache, opt-in (added 2026-12-11; after Phase 7 unless Phase 5's gate moves it earlier)
 
