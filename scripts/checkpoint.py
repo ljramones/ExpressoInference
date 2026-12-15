@@ -2,6 +2,7 @@
 import argparse
 from array import array
 import csv
+import fcntl
 from hashlib import sha256
 import json
 import math
@@ -9,6 +10,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+
+from benchmark_lock import INHERITED_FD, LOCK_PATH
 
 MODULE=Path(__file__).resolve().parents[1]
 
@@ -59,11 +62,23 @@ def score_capture(a):
         row.update(compare(logits(require(a.reference/name,'llama.cpp reference logits')),logits(a.out/name)))
         if a.runner_reference:
             row['runner_bit_identical']=data==require(a.runner_reference/name,'engine capture logits').read_bytes()
-        if len(row)>1:
-            report[str(pos)]=row
+        report[str(pos)]=row
     (a.out/'agreement.json').write_text(json.dumps(report,indent=2)+'\n')
-    if any(not (r.get('passed',True) and r.get('runner_bit_identical',True)) for r in report.values()):
+    # every position carries its verdict: a missing key is a failure, never a pass (guards fail closed)
+    if not report or any(not (r['passed'] and (r['runner_bit_identical'] if a.runner_reference else True)) for r in report.values()):
         raise ValueError('Public-session logit gate failed')
+
+
+def require_benchmark_lock():
+    """The GPU lock must be held through the inherited descriptor (scripts/with-benchmark-lock.py): the descriptor names
+    the lock file, and a non-blocking flock on it succeeds (a no-op for the holder; it fails if another process holds it)."""
+    fd=int(os.environ[INHERITED_FD])
+    if not os.path.samestat(os.fstat(fd),os.stat(LOCK_PATH)):
+        raise ValueError(f'{INHERITED_FD}={fd} is not {LOCK_PATH}: run under scripts/with-benchmark-lock.py')
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ValueError(f'{LOCK_PATH} is held by another process, not through {INHERITED_FD}') from None
 
 
 def main():
@@ -80,7 +95,7 @@ def main():
     p.add_argument('--generation-cycles',type=int,default=2)
     p.add_argument('--generation-seconds',type=float,default=0)
     a=p.parse_args()
-    os.fstat(int(os.environ['DYNAMISGPU_BENCHMARK_LOCK_FD']))
+    require_benchmark_lock()
     cpfile=MODULE/'target/runtime-cp.txt'
     jars=[j for j in (MODULE/'target').glob('expresso-inference-*.jar') if not j.name.endswith('-sources.jar')]
     if len(jars)!=1 or not cpfile.is_file(): raise ValueError('Build public module and generate target/runtime-cp.txt')
