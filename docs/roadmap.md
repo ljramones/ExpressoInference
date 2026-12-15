@@ -15,16 +15,17 @@ and carry no time estimate; the README's dates are projections from the pace so 
 | 3 | Decode efficiency to parity (order-preserving only) | 2b | M–L |
 | 3·O | Observability: a Phase 3 slice after its gate work, off the critical path; Phase 7 extends it (added 2026-12-13) | 2b | S |
 | 4 | Speculative I: prompt-lookup drafter | 2b | M |
-| 5 | General llama; public model inspection and chat rendering for Barista (added 2026-12-14) | 1, 2b, 3 | L |
-| 5b | Serving API for Barista: incremental output, cancellation, receipts, confirmed release, capabilities (refocused 2026-12-14; Barista owns the server) | 5; 2b's admission and sampler; 3·O's receipt; 3's sampler fix | S–M |
+| 5 | General llama (with 5b-2, chat rendering for Barista) | 1, 2b, 3 | L |
+| 5b-1 | Engine API for Barista, current Llama model: incremental output, cancellation, finish reason and receipt, inspection, release, capabilities (2026-12-14; the server is Barista's B3) | 3, 4; 2b's admission and sampler; 3·O's receipt; 3's sampler fix | S |
+| 5b-2 | Chat rendering and exact prompt length for Barista (with Phase 5) | 5 | S (within 5) |
 | 6 | Families: Qwen3 dense, Gemma 3 | 5 | M–L |
-| 7 | Batched decode across sessions, within the invariance width | 2b, 4, 5, 5b | M |
+| 7 | Batched decode across sessions, within the invariance width | 2b, 4, 5, 5b-1 | M |
 | 8 | Structured output | 2b, 4, 7 | M |
 | 9 | Speculative II: Llama 3.2 1B drafter | 4, 5, 7 | M |
 | 10 | MoE: Qwen3-30B-A3B, then Mixtral | 6, 7 | L |
 | 11 | gpt-oss (added 2026-12-11) | 10 | L |
 | 12 | Hybrid linear attention: Qwen3.5, Qwen3-Next (added 2026-12-11) | 6 (dense hybrids); 10 (MoE hybrids) | L |
-| 13 | Native compilation and deployment: GraalVM Native Image (added 2026-12-14) | 5, 5b; the feasibility spike 13·S | L (to be confirmed at Phase 5's gate, from the spike) |
+| 13 | Native compilation and deployment: GraalVM Native Image (added 2026-12-14) | 5, 5b-1 (and Barista's B3 server for 13.6); the feasibility spike 13·S | L (to be confirmed at Phase 5's gate, from the spike) |
 | 13·S | Native Image feasibility spike, and a CI native-image smoke job kept through Phases 6–12 (added 2026-12-14) | 5 | S |
 | PM | Precompiled Metal shaders (metallibs / binary archives), independent of GraalVM (added 2026-12-14) | — (earlier than 13; any time) | S (proposed) |
 | LC | Long context: quantized KV cache, opt-in (added 2026-12-11) | 7 (or earlier: an open decision for Phase 5's gate) | M |
@@ -369,17 +370,21 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - any change in reduction order (8–16 lanes per row moved to Phase 2a);
   - new models;
   - batching.
-- **Exit gate:**
-  - **Bits:** outputs byte-identical to the Phase 2a capture at 4K and 32K, for 1–16 rows.
-  - **Shape parameters:** each specialization is byte-equal to its generic kernel on 8B shapes, and the generic kernels pass on the 1B, 3B and 70B shapes.
-  - **Speed (2026-12-11): decode at ≥ 85% of our own memory floor**, which is what MLX measures (85–86% of its floor): **≥ 82 tok/s at 4K and ≥ 47.5 tok/s at 32K** on Llama 3.1 8B Q4_K_M, cooled, with the 32K figure under the 32K protocol and the same campaign rules. Sustained numbers are reported.
-    - **Intermediate checkpoint:** llama.cpp parity, ≥ 78 tok/s at 4K and ≥ 45 tok/s at 32K (the original gate, set before MLX and Magnitude were measured).
-    - **Measured on the shipped defaults (2026-12-11):** the engine as W5 ships it, with no opt-in flags.
-    - **Against PR #5's floors:** 80.7% and 80.5%.
-    - **llama.cpp in the same record:** 78.4 and 47.3 tok/s.
-    - **Fallback:** if the order-preserving work lands short, Phase 3 passes at its measured figure, provided it is ≥ 75 tok/s at 4K, and publishes that figure.
-  - **Launches:** ≤ 7 dispatches per layer.
-  - **Load:** a warm load takes ≤ 3 s from the repack cache.
+- **Exit gate** (reconciled with the Phase 3 gate checklist; the maintainer, 2026-12-14):
+  - **Bits:** outputs byte-identical to the four frozen captures (4K and 32K, default and fast-exact modes). Bit-identity for 1–16 rows is rerun on the integrated build: 2b's PackedRowsHardwareTest, plus the fork and append gates where cheap.
+  - **Shape parameters:** each specialization is byte-equal to its generic kernel on 8B shapes. The 1B, 3B and 70B shapes are a conformance-only gate item: synthetic weights at those shapes, fast routes and their fallbacks, both numeric modes, run between timing windows.
+  - **Speed:** the registered qualification decides it, under the pre-registered method and protocol (llama.cpp and MLX in the same session, fresh process per run, N = 15 per engine per depth). Phase 3 closes at the highest tier reached:
+
+    | Depth | Tier 1 | Tier 2 | Tier 3 |
+    |---|---|---|---|
+    | 4K | 82 tok/s | 78 | 75 |
+    | 32K (the same % of floor) | 47.5 tok/s (85%) | 45.3 (81%) | 43.4 (77.6%) |
+
+    - If tier 1 isn't reached at either depth, MLX parity is carried forward as a named target with its candidate list.
+    - The fast-exact mode stays within 15% of default on decode (D8), measured in the same qualification.
+    - The earlier speed lines (≥ 82 / ≥ 47.5 at ≥ 85% of floor; the llama.cpp checkpoint ≥ 78 / ≥ 45; the ≥ 75 fallback) are superseded by this table.
+  - **Launches:** reported, not a gate item. About 8 dispatches per layer today; after pipelining, each launch costs about 2–4 µs.
+  - **Load:** a warm load (a fresh process) is measured at the gate against ≤ 3 s. If it misses, it is carried forward to the post-gate load item: first a parallel repack, then the repacked-weight cache (In item 7). The precompiled-shader item stays on the roadmap for its own reasons.
 - **Risks:**
   - **The speed bar may still be missed.** With lanes per row moved into 2a, there's no structural cap, but the appendix's estimates overlap. The written fallback applies.
   - **Concurrent encoders** need new DynamisGPU API (a 2.x minor release) and careful hazard tracking.
@@ -438,9 +443,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **`qualify` records** include the macOS version and build.
   - **Tied embeddings,** and streaming repack for 70B.
   - **A small shared module** holds the spec, binder and tables, used by both NNJava and the engine. It lives in DynamisMLKernels (follow-up answer 2).
-  - **Barista requirements (added 2026-12-14; Barista's `docs/engine-compatibility.md`).** Barista owns the HTTP server, CLI, model management and service-level scheduling. The engine owns execution, numerical correctness, tokenization, sampling and physical resources. Phase 5 delivers two public APIs:
-    - **Model inspection and memory estimation (Barista requirement 1).** A public `inspect(Path)` reads the GGUF without opening the GPU. It returns the model spec, the binder's verdict (supported, or refused with the missing features named) and the model and file digests. A conservative peak-memory estimate for a given context length, numeric mode and session count covers weights, KV pages, scratch and staging. Barista sizes imports from it instead of a measured launch profile.
-    - **Engine-owned chat template rendering (Barista requirement 2).** A public renderer takes a message list (roles, content, generation prompt on or off) and returns the exact input token IDs, plus the rendered text for display. It applies the model's own template from GGUF metadata through the Jinja engine above. It reports the template's revision: the digest of the template string, plus the renderer's version. Barista no longer rejects chat requests.
+  - **Phase 5b-2 runs with this phase (2026-12-14):** the chat renderer above is exposed as public API for Barista, with the exact prompt length. Model inspection is in Phase 5b-1.
   - **Qualification set:**
     - Llama 3.2 1B and 3B;
     - Llama 3.1 8B in Q4_K_M, Q5_K_M, Q6_K and Q8_0;
@@ -462,8 +465,6 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Device gate:** with the device-name check removed, the portable profile passes every gate on this M4 Max.
   - **Minimum OS:** opening a model below macOS 15 fails with a typed error. A test covers this by simulating the OS version check, since only this macOS 27 machine is available. The `qualify` record states the OS version and build.
   - **Shared binder:** NNJava's GGUF Llama path loads through it, and NNJava's suites pass.
-  - **Inspection (Barista 1):** for every model in the qualification set, `inspect` agrees with what opening the model binds, or refuses it with the same named features. The peak estimate is never below the measured peak at 4K and 32K (or the model's maximum context) in either numeric mode; the record reports the margin. Inspection opens no GPU resources (a test asserts it).
-  - **Chat rendering (Barista 2):** for every model in the set and a corpus of real conversations, the public renderer's token IDs equal the pinned llama.cpp renderer's. The reported template digest matches the GGUF's template string.
   - **Open decision at this gate (2026-12-13): the quantized KV cache's timing.** Keep it after Phase 7, or move it ahead of Phases 6 and 7 if long context is a priority. Inputs: the 32K %-of-floor after Phase 3, and SealKV's Apple measurements (encode cost, in-loop reconstruction cost). See "Long context: quantized KV cache".
 - **Risks:**
   - **One test machine:** only this Mac is available, so "any Apple Silicon" is proven by forcing the portable profile here (question 3).
@@ -472,48 +473,59 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Java heap:** 70B repack memory.
 - **Size (relative):** L.
 
-### Phase 5b: Serving API for Barista (added 2026-12-13 as a minimal server; refocused 2026-12-14)
+### Phase 5b-1: Engine API for Barista, current Llama model (2026-12-14; replaces the minimal server)
 
-- **Ownership (2026-12-14):** Barista owns the HTTP server, the OpenAI-compatible endpoints, the CLI, model management and service-level scheduling. ExpressoInference owns execution, numerical correctness, tokenization, sampling and physical resources (KV pages, GPU buffers, sessions). This phase gives Barista the public engine API its server needs. The engine ships no HTTP server. The earlier plan's endpoints, FIFO queue and HTTP error mapping now belong to Barista.
-- **Goal:** a public, versioned API for incremental generation, cancellation, receipts, confirmed release and capability discovery. It must not change a bit: the numerical contract and every frozen capture stay as they are.
+- **Ownership (the maintainer, 2026-12-14):**
+  - **Barista** (its B3): the HTTP server, the CLI and the OpenAI-compatible API, plus model management and service-level scheduling.
+  - **The engine:** execution, numerical correctness, tokenization, sampling and physical resources (KV pages, GPU buffers, sessions). The engine renders chat templates (Phase 5b-2); Barista has no renderer.
+  - Requirements and gaps: Barista's `docs/engine-compatibility.md`.
+- **Shared Mac:** Barista's hardware runs on this Mac take the same benchmark lock as the engine's, and never run during an engine timing window.
+- **Goal:** the capabilities Barista needs, for the current Llama model, without changing a bit.
 - **Depends on:**
-  - 5 (the general loader, inspection, and the chat renderer from GGUF metadata);
-  - 2b (admission with typed refusals: `admit(int)` and typed page refusal, released publicly here; the device sampler, C2.7, with its seed and logit bias);
-  - Phase 3's observability slice (the base of the reproducibility receipt);
-  - Phase 3's sampler fix (a slot is reused only after DynamisGPU retires its last submission); confirmed release builds on the same retirement rule.
+  - 3 and 4 (pipelined decode and the speculative path in their final form);
+  - 2b (admission with typed refusals: `admit(int)` and typed page refusal, released publicly here; the device sampler, C2.7);
+  - Phase 3's observability slice (the base of the receipt) and its sampler fix (a slot is reused only after DynamisGPU retires its submission).
 - **In** (the numbers refer to Barista's requirements):
-  - **Incremental generation with committed output (3).** A public generation call delivers committed segments before completion: token IDs plus text, on a callback or iterator Barista drives.
-    - "Committed" means final. A segment is never retracted: no draft tokens from Phases 4 and 9 before they are accepted, and no text that could still be a stop string's prefix.
-    - Detokenization is stop-safe. Bytes of a split UTF-8 sequence are held back until the sequence is complete. Text that could begin a stop string is held back until it is ruled out or the stop fires, and the stop string itself is never emitted.
-    - A slow consumer exerts backpressure on delivery only. It never changes the order of GPU work, or the tokens.
-  - **Cooperative cancellation (4).** A cancellation signal Barista can raise at any time.
-    - The engine observes it between prefill chunks and between decode steps, so it takes effect within one chunk or one step. It fires no GPU-side abort.
-    - It ends with a typed outcome (cancelled during prefill or during decode, tokens committed so far) and then the release acknowledgement below. `PendingQuestion.cancel()` stays for queued questions.
-  - **Complete reproducibility receipts (5).** Every generation returns a typed receipt. It holds everything needed to replay the run bit for bit and to identify the execution:
-    - engine version and contract version; numeric mode;
-    - the kernel bundle (DynamisMLKernels version and shader manifest digest) and the DynamisGPU version;
-    - model file digest; tokenizer and chat-template digests;
-    - effective sampling settings after defaults (temperature, top-k, top-p, seed, logit bias, stop set);
-    - input and output token counts and the stop reason;
-    - execution details: context capacity, prefill chunking, pipelined or not, the fast routes taken, device fingerprint, and the macOS version and build.
-  - **Confirmed release and KV recovery (6).** Closing a session, after completion, an error or cancellation, returns an acknowledgement only when its GPU work has retired and its KV pages are back in the pool. `kvUsage()` and the idle page count then show the recovery. Release after cancellation is covered explicitly; this is the case Barista lists as open against 0.2.0.
-  - **Capability and version discovery (7).** A public, typed `capabilities()`:
-    - engine and contract versions;
-    - supported architectures, quantization formats and numeric modes;
-    - the device profile;
-    - which of the features above are present: inspection, chat rendering, incremental generation, cancellation, receipts, confirmed release, admission.
-    Barista enables features from this instead of inspecting public symbols with `javap`.
-  - **Release:** the API ships in the first engine release after this phase's gate. Barista's compatibility recheck order then runs on it: direct reference, raw service parity, streaming and cancellation, frozen captures, the matched performance campaign.
-- **Out:** the HTTP server, endpoints, CLI, model management and service-level scheduling (Barista); batching and concurrent decode (Phase 7); multi-process serving.
+  - **Incremental generation (3).** Committed tokens are delivered in order through a callback or an iterator.
+    - Nothing speculative is ever delivered: Phase 4's drafts appear only after acceptance.
+    - Text is stop-safe. Split UTF-8 and possible stop-string prefixes are held back until settled, and a stop string is never emitted.
+    - A slow consumer slows delivery only. It never changes the GPU work or the tokens.
+  - **Cooperative cancellation (4).** Cancellation takes effect at a step boundary and reuses the stop-token path: the ahead step is discarded and its KV truncated. The session is then byte-identical to an unpipelined run stopped at the same point. During prefill, it is observed between chunks.
+  - **Finish reason, token counts and the reproducibility receipt (5).** The receipt is produced for every generation, whether or not metrics are on (the maintainer, 2026-12-14).
+    - Finish reason: end token, stop string, length or cancelled. Counts: input and output tokens.
+    - The receipt holds:
+      - the engine and contract versions, and the numeric mode;
+      - the kernel bundle (DynamisMLKernels version and shader manifest digest) and the DynamisGPU version;
+      - the model, tokenizer and chat-template digests, and digests of the prompt and output tokens (for verification; the receipt does not carry the tokens);
+      - the effective sampling settings after defaults;
+      - execution details: capacity, prefill chunking, pipelining, the settings that select the fast routes (DMK version, shader manifest, `dynamismlkernels.*` switches), the device fingerprint, and the macOS version and build. Per-dispatch kernel-route names come later, through a small DMK query API.
+  - **Inspection and memory estimate (1).** A public API reports weights, KV per position, scratch and peak memory without opening the GPU.
+  - **Confirmed release (6).** Closing a session, after completion, an error or cancellation, returns once its GPU work has retired and its pages are back in the pool.
+  - **Capability and version discovery (7).** A typed `capabilities()` names the engine and contract versions and which of the features above are present. Barista no longer needs `javap`.
+  - **Release:** ships in the first engine release after this gate. Barista's recheck order runs on it: direct reference, raw service parity, streaming and cancellation, frozen captures, the matched performance campaign.
+- **Out:**
+  - Barista's B3: the HTTP server, the CLI, the OpenAI-compatible API, model management and service-level scheduling.
+  - Phase 5: other models and chat rendering (5b-2).
+  - Phase 7: batching.
 - **Exit gate:**
-  - **Bits:** for a fixed seed, incremental generation's tokens equal `generate()`'s, bit for bit, in both numeric modes. The four frozen captures stay byte-identical with the new API in use.
-  - **Committed output (3):** the concatenated segments equal the final decoded text, byte for byte. Tests cover split UTF-8 (multi-byte characters across token boundaries), stop strings across segment boundaries, and a stalled consumer.
-  - **Cancellation (4):** cancelling during prefill and during decode, at several points, ends within one chunk or step. Every page returns to the pool and the session is reusable or closed as requested. Tests cover the paths Barista calls disconnect and stalled delivery.
-  - **Receipts (5):** replaying a run from its receipt alone reproduces its tokens bit for bit, in both numeric modes.
-  - **Release (6):** after completion, error and cancellation, the acknowledgement arrives only after retirement, and the idle page count returns to its starting value. This holds under the pipelined-decode stress test.
-  - **Discovery (7):** `capabilities()` reports exactly the features present. A test checks each feature against it.
-  - **Barista:** Barista's adapter compiles against the release and passes its direct-reference and served-parity checks.
-- **Size (relative):** S–M.
+  - **Bits:** incremental output equals `generate()`'s tokens, bit for bit, in both numeric modes. The four frozen captures are unchanged.
+  - **Cancellation:** at several prefill and decode points, it leaks no pages (`kvUsage` back to baseline), and the session is byte-identical to an unpipelined run stopped at the same point.
+  - **Committed text:** the concatenated segments equal the final decoded text, byte for byte. Tests cover split UTF-8, stop strings across segments, and a stalled consumer.
+  - **Receipt:** replaying from the receipt plus the original input reproduces the tokens bit for bit, and the prompt digest verifies the input (this matches Barista's design).
+  - **Inspection:** the peak estimate is never below the measured peak at 4K and 32K in either numeric mode. Inspection opens no GPU resources.
+  - **Release and discovery:** after completion, error and cancellation, the page count returns to baseline. `capabilities()` reports exactly the features present.
+- **Size (relative):** S.
+
+### Phase 5b-2: Chat rendering for Barista (with Phase 5; 2026-12-14)
+
+- **Goal:** chat-template rendering from GGUF metadata, and the exact prompt length, exposed as public API for Barista. Barista has no renderer.
+- **Depends on:** 5 (the Jinja engine and tokenizer from GGUF metadata). It runs with Phase 5.
+- **In:** a public renderer. It takes messages (roles, content, generation prompt on or off) and returns the exact input token IDs, their count and the rendered text. It reports the template's digest and the renderer's version.
+- **Exit gate:** for every model in Phase 5's set and a corpus of real conversations:
+  - the token IDs equal the pinned llama.cpp renderer's;
+  - the reported prompt length equals the number of IDs;
+  - the template digest matches the GGUF's template string.
+- **Size (relative):** S, within Phase 5.
 
 ### Phase 6: Families, Qwen3 dense and Gemma 3
 
@@ -555,7 +567,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - 2b (width, KV growth, device sampler);
   - 4 (verify rows share the width);
   - 5 (works for every qualified model);
-  - 5b (the serving API: batching keeps its incremental output, cancellation, receipts and release guarantees; Barista's service-level queue submits to the batching scheduler).
+  - 5b-1 (the engine API for Barista: batching keeps its incremental output, cancellation, receipts and release guarantees; Barista's service-level queue submits to the batching scheduler).
 - **In:**
   - **Scheduler:** runs on the owner thread, with asynchronous submission so host and GPU overlap.
   - **Cross-session rows:** up to 16 per pass (sessions × verify rows ≤ 16), with per-session page tables and mixed depths in one attention dispatch.
@@ -576,14 +588,14 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **Fitting:** the coefficients are fitted from measured steps on each device and published with the scheduler.
     - **Admission:** appends (prefill-form rows over a long prefix) are admitted only while every decoding session stays within its latency target.
   - **Per session:** streaming and cancellation.
-  - **Barista's queue** submits sessions to the engine's batching scheduler (the engine owns physical scheduling; Barista owns service-level scheduling). Phase 5b's API and its gates are unchanged.
+  - **Barista's queue** submits sessions to the engine's batching scheduler (the engine owns physical scheduling; Barista owns service-level scheduling). Phase 5b-1's API and its gates are unchanged.
   - **Observability (2026-12-13):** queue time, batch occupancy, preemptions, scheduler decisions and KV-cache usage, added to Phase 3's metrics snapshot and JFR events under the same rules (no bit changes; overhead measured).
   - **Chunked prefill (2026-12-11):** the scheduler interleaves prompt chunks with decode, so a long prompt doesn't stall the sessions already decoding.
   - **Vector path against matrix units (2026-12-09; restated by D9, 2026-12-11):**
     - **Measure** multi-row throughput on the vector (SKINNY) path for m = 1 to 16.
     - **The batching configuration runs the matrix-unit kernel** for every pass of 1–16 rows, single rows included (D9). It is inside default mode, deterministic and batch-invariant within the configuration; fast exact batching stays on the vector path.
     - **Known cost:** a batching server with one active request runs it at the matrix-unit kernel's single-row speed (MLX's is 1.39–1.61× its single-row kernel on the GEMVs). Choosing the batching configuration is a deployment decision.
-- **Out:** multi-process serving. (The network API is Barista's; the engine API it uses is Phase 5b's.)
+- **Out:** multi-process serving. (The network API is Barista's; the engine API it uses is Phase 5b-1's.)
 - **Exit gate:**
   - **Bits:** every session's tokens are byte-identical to its solo run in the same configuration, with and without prompt lookup.
   - **Throughput:** aggregate 4K decode ≥ 2.0× single at 4 sessions and ≥ 3.0× at 8. MLX reaches 2.3× at 4.
@@ -701,7 +713,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 
 - **Goal:** ExpressoInference as a native executable and a C-compatible shared library, with no separate JVM, built from
   the same source tree as the JVM build.
-- **Depends on:** 5 and 5b (13.6 packages Barista's server with the engine), and the feasibility spike 13·S below.
+- **Depends on:** 5 and 5b-1 (13.6 packages Barista's server with the engine), and the feasibility spike 13·S below.
 - **Baseline toolchain:** GraalVM Community Edition. Oracle GraalVM's profile-guided optimization (PGO) is evaluated
   separately and is optional.
 - **Milestones:**
@@ -845,4 +857,4 @@ External work the roadmap draws on. Design references only, unless marked otherw
 |---|---|---|---|
 | HazyResearch/Megakernels | MIT (its ThunderKittens submodule's license is checked separately) | Design reference only: CUDA on H100/B200, no Metal-portable code. Linked to the persistent decode megakernel idea. | The ahead-of-time instruction scheduler; per-chunk completion counters; shared-memory paging. |
 | SealKV (Dao-AILab; arXiv 2612.02036) | Apache-2.0 | Leading reference for the quantized KV cache (after Phase 7). | K4V4 at 4.41 bits per value; its sealed 16-token blocks and rotation; the costs to measure on Apple (encode per block, reconstruction in attention's inner loop). |
-| Basalt (jesdga95/basalt) | MIT | Reference only, not a kernel source: CUDA on NVIDIA Blackwell (sm_120/121), nothing runs on Apple. For Phase 5b's API surface and Phase 10's weight quantization. | Its server's OpenAI- and Anthropic-compatible APIs (the endpoints and streaming Barista's server mirrors; Phase 5b's engine API serves them); STQ-Trellis packs: mixed-bitrate trellis weight quantization per expert, 1.5–4 bpw, for MoE models (Phase 10). |
+| Basalt (jesdga95/basalt) | MIT | Reference only, not a kernel source: CUDA on NVIDIA Blackwell (sm_120/121), nothing runs on Apple. For Phase 5b's API surface and Phase 10's weight quantization. | Its server's OpenAI- and Anthropic-compatible APIs (the endpoints and streaming Barista's server mirrors; Phase 5b-1's engine API serves them); STQ-Trellis packs: mixed-bitrate trellis weight quantization per expert, 1.5–4 bpw, for MoE models (Phase 10). |
