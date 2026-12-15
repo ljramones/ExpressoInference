@@ -384,7 +384,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - The fast-exact mode stays within 15% of default on decode (D8), measured in the same qualification.
     - The earlier speed lines (≥ 82 / ≥ 47.5 at ≥ 85% of floor; the llama.cpp checkpoint ≥ 78 / ≥ 45; the ≥ 75 fallback) are superseded by this table.
   - **Launches:** reported, not a gate item. About 8 dispatches per layer today; after pipelining, each launch costs about 2–4 µs.
-  - **Load:** a warm load from the repack cache is measured at the gate against ≤ 3 s. If it misses, it is carried forward to the precompiled-shader item.
+  - **Load:** a warm load (a fresh process) is measured at the gate against ≤ 3 s. If it misses, it is carried forward to the post-gate load item: first a parallel repack, then the repacked-weight cache (In item 7). The precompiled-shader item stays on the roadmap for its own reasons.
 - **Risks:**
   - **The speed bar may still be missed.** With lanes per row moved into 2a, there's no structural cap, but the appendix's estimates overlap. The written fallback applies.
   - **Concurrent encoders** need new DynamisGPU API (a 2.x minor release) and careful hazard tracking.
