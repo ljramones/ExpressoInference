@@ -392,7 +392,7 @@ public final class LlamaModel implements AutoCloseable {
             }
             if (!pack.isEmpty()) ingestGroup(pack);
         } catch (RuntimeException | Error failure) {
-            if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+            if (failure instanceof KvCapacityException) throw failure;   // the refused pass or step changed nothing; earlier passes or steps of this call stay in KV
             try {
                 if (isolatedFailure(failure)) {
                     for (var q : inputs) q.close();
@@ -437,7 +437,10 @@ public final class LlamaModel implements AutoCloseable {
 
         private LlamaModel model() { return LlamaModel.this; }
 
-        /** Evaluate remaining rows, commit this branch, and return its caller-owned full vocabulary. */
+        /**
+         * Evaluate remaining rows, commit this branch, and return its caller-owned full vocabulary. Committing replaces the
+         * session's sequence with this branch, which ends the session's admission ({@link Session#admit}).
+         */
         public float[] finish() {
             synchronized (LlamaModel.this) {
                 requireOpen();
@@ -456,7 +459,7 @@ public final class LlamaModel implements AutoCloseable {
                     state = QuestionState.COMPLETE;
                     return result;
                 } catch (RuntimeException | Error failure) {
-                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+                    if (failure instanceof KvCapacityException) throw failure;   // the refused pass or step changed nothing; earlier passes or steps of this call stay in KV
                     try {
                         if (isolatedFailure(failure)) close();
                         else LlamaModel.this.close();
@@ -567,6 +570,11 @@ public final class LlamaModel implements AutoCloseable {
          * Admission (Phase 2b): reserves the KV pages for {@code tokens} more positions of this session without running
          * anything, so the later appends up to that length can't run out of KV. Growth happens here if needed. Throws
          * {@link KvCapacityException}, with nothing changed, when the pages don't fit under the model's KV ceiling.
+         * <p>The reservation lasts until one of these calls ends it: {@link #truncate} releases the reserved pages after
+         * the retained prefix; a question's {@link PendingQuestion#finish()} releases them (the question's branch gets no
+         * reserved pages, and its own rows take free pages); {@link #close()} releases them. After such a call, admit again
+         * if the guarantee is still needed. Without it, a later pass that needs a page throws {@link KvCapacityException}
+         * when the pool is full; it never writes or reads a page that the session no longer holds.
          */
         public void admit(int tokens) {
             synchronized (LlamaModel.this) {
@@ -617,7 +625,10 @@ public final class LlamaModel implements AutoCloseable {
         /** Committed position; staged private rows become visible when their question finishes. */
         public int position() { synchronized (LlamaModel.this) { requireLive(); return sequence.tokens(); } }
 
-        /** Discard tokens after retainedTokens and keep the existing prefix in GPU memory. */
+        /**
+         * Discard tokens after retainedTokens and keep the existing prefix in GPU memory. Releases every KV page after the
+         * retained prefix, pages reserved by {@link #admit} included.
+         */
         public void truncate(int retainedTokens) {
             synchronized (LlamaModel.this) {
                 usable();
@@ -651,7 +662,7 @@ public final class LlamaModel implements AutoCloseable {
                 try {
                     return appendTo(sequence, ids, rows, form == AppendForm.DECODE ? MetalGraph.C24_ROWS : MetalGraph.BATCH);
                 } catch (RuntimeException | Error failure) {
-                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+                    if (failure instanceof KvCapacityException) throw failure;   // the refused pass or step changed nothing; earlier passes or steps of this call stay in KV
                     // A failed command can leave the GPU or reserved KV pages partially advanced.
                     try {
                         if (sessions.size() > 1 && isolatedFailure(failure)) close();
@@ -738,7 +749,7 @@ public final class LlamaModel implements AutoCloseable {
                         noteStep(gpu, dispatches, count);
                     }
                 } catch (RuntimeException | Error failure) {
-                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+                    if (failure instanceof KvCapacityException) throw failure;   // the refused pass or step changed nothing; earlier passes or steps of this call stay in KV
                     // As append: a failed command can leave the GPU or reserved KV pages partially advanced.
                     try {
                         if (sessions.size() > 1 && isolatedFailure(failure)) close();
