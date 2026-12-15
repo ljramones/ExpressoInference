@@ -105,7 +105,7 @@ class PipelinedSamplerStressTest {
         model.pipelineGenerate(pipelined);
         assertEquals(pipelined, model.pipelinesGenerate());
         try (var s = model.openSession(PRECISION)) {
-            int[] tokens = s.generate(c.prompt(), NEW_TOKENS, c.temperature(), SEED, null, stops);
+            int[] tokens = s.generate(c.prompt(), NEW_TOKENS, c.temperature(), SEED, (LogitBias) null, stops);
             if (pipelined) {
                 int ahead = s.stepsSubmittedAhead(), n = tokens.length;
                 assertTrue(ahead <= n && ahead >= n - 2 - n / PAGE, c.name() + ": steps submitted ahead: " + ahead + " of " + n);

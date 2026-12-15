@@ -326,7 +326,8 @@ final class MetalGraph implements AutoCloseable {
         head=weight("output.weight",VOCAB,D);
         logits=buffer(4L*VOCAB*C24_ROWS);
         logitBias=buffer(4L*VOCAB); biased=buffer(4L*VOCAB); finiteScratch=buffer(4L*VOCAB); finiteSum=buffer(4L*(FINITE_ROWS+4));
-        token=buffer(16);
+        // one drawn token per row of a verify pass (Phase 4); the device-side gather reads row 0, so it follows one-row draws only
+        token=buffer(4L*C24_ROWS);
         positions=buffer(4L*BATCH);
         x0=activation(D); x1=activation(D); norm=activation(D);
         q=activation(D); k=activation(KD); v=activation(KD); qr=activation(D); kr=activation(KD); qkv=buffer(2L*(D+2*KD));
@@ -752,6 +753,42 @@ final class MetalGraph implements AutoCloseable {
         return run(List.of(new Input(seq, ids, offset, count)), new int[] {count - 1}, reconstruct, settings, bias).token();
     }
 
+    /**
+     * Phase 4 verify: appends one pass of {@code count <= 16} rows (C2.2: SKINNY and C2.4, so every row's logits and KV
+     * equal decoding it alone) and draws a token after every row on the device. Row {@code j}'s draw is keyed on
+     * {@code start + j + 1}, the absolute position its token takes, which is the draw {@link #appendAndDraw} (or a
+     * pipelined one-row step) makes after rows {@code 0..j} are appended one at a time. Only the tokens are read back.
+     * Synchronous, as every pass of more than one row: the caller submits it with no step in flight, and the next step
+     * takes its input from the host (the device-side gather reads row 0's token only).
+     */
+    int[] appendAndDrawRows(PagedKvCache.Sequence seq, int[] ids, int offset, int count, Sampler.Settings settings, boolean reconstruct) {
+        if (count < 1 || count > C24_ROWS) throw new IllegalArgumentException("A verify pass has 1-" + C24_ROWS + " rows: " + count);
+        int[] rows = new int[count];
+        for (int j = 0; j < count; j++) rows[j] = j;
+        return run(List.of(new Input(seq, ids, offset, count)), rows, reconstruct, settings, null).tokens();
+    }
+
+    /**
+     * Phase 4: shortens {@code seq} to {@code tokens} after a verify pass and keeps the {@code pages} it held before the
+     * pass. Truncation releases every page past {@code tokens}, admitted ones (Phase 2b) among them, so those are admitted
+     * again: an admission made before a speculative generation still holds after it, as after plain generation. No step
+     * may be in flight (the page table can change).
+     */
+    void rollback(PagedKvCache.Sequence seq, int tokens, int pages) {
+        cache.truncate(seq, tokens);
+        long spare = (long) pages * PAGE - tokens;
+        if (spare > 0) admit(seq, Math.toIntExact(spare));   // the released pages are free: no growth, no refusal
+    }
+
+    /**
+     * Whether {@code rows} more positions of {@code seq} fit under the KV ceiling, with a growth if one is needed (Phase 4:
+     * a verify pass never needs pages that plain generation, one row at a time, wouldn't get).
+     */
+    boolean fits(PagedKvCache.Sequence seq, int rows) {
+        var stats = cache.stats();
+        return stats.pages() - stats.free() + (long) cache.pagesNeeded(seq, rows) <= maxPages;
+    }
+
     /** Test hook: whether the finiteness check accepts {@code row} (written to the logits buffer, then checked). */
     boolean logitsFinite(float[] row) {
         if (row.length != VOCAB) throw new IllegalArgumentException("row width");
@@ -799,7 +836,11 @@ final class MetalGraph implements AutoCloseable {
         return ByteBuffer.wrap(read.bytes()).order(ByteOrder.LITTLE_ENDIAN).getFloat(0) == 0f;   // NaN != 0
     }
 
-    private record Outcome(float[][] logits, int token) {}
+    /** A step's logits read back, and the tokens its device draw wrote: one per drawn row (empty without a draw). */
+    private record Outcome(float[][] logits, int[] tokens) {
+        /** The drawn token of a one-row draw; -1 without a draw. */
+        int token() { return tokens.length == 0 ? -1 : tokens[0]; }
+    }
 
     private Outcome run(List<Input> inputs, int[] outputs, boolean reconstruct, Sampler.Settings draw) {
         return run(inputs, outputs, reconstruct, draw, null);
@@ -927,10 +968,20 @@ final class MetalGraph implements AutoCloseable {
         }
     }
 
+    /**
+     * Output rows of the last submitted device draw: 1 for a decode step, up to 16 for a verify pass (Phase 4). A
+     * device-token step gathers the token at row 0 of the token buffer, so it may follow only a one-row draw.
+     */
+    private int drawnRows;
+
     private Pending submit(List<Input> inputs, boolean deviceToken, int[] outputs, boolean reconstruct, Sampler.Settings draw, LogitBias bias) {
         if (bias != null && draw == null) throw new IllegalArgumentException("A logit bias applies to a device draw");
+        if (draw != null && (inputs.size() != 1 || outputs.length > C24_ROWS || bias != null && outputs.length != 1))
+            throw new IllegalArgumentException("A device draw takes one segment's rows (at most " + C24_ROWS + "; with a bias, one row)");
         if (deviceToken && (inputs.size() != 1 || inputs.getFirst().count() != 1 || embedBuffer == null))
             throw new IllegalStateException("a device-token step is one row, with the embedding table uploaded");
+        if (deviceToken && drawnRows != 1)
+            throw new IllegalStateException("a device-token step gathers the token of a one-row draw: the last draw had " + drawnRows + " rows");
         long started = System.nanoTime();
         int count = 0;
         var segments = new ArrayList<Rows>(inputs.size());
@@ -981,7 +1032,8 @@ final class MetalGraph implements AutoCloseable {
             GpuReadback drawn = null, finiteRead = null;
             boolean uploadBias = bias != null && bias != loadedBias;
             // Output rows go through the final norm one at a time, then the head in groups of up to 16 rows (one read of
-            // the head per group); a device draw takes the last row alone.
+            // the head per group); a device draw takes the last row alone, or every row of a verify pass (Phase 4: one
+            // group, the check above).
             for (int g0 = 0; g0 < outputs.length; g0 += C24_ROWS) {
                 int g = Math.min(C24_ROWS, outputs.length - g0);
                 // Phase 3 (the maintainer, 2026-12-13): the final norm and the vocab head carry their own labels in a
@@ -1002,7 +1054,6 @@ final class MetalGraph implements AutoCloseable {
                     }
                 } else {
                     var last = segments.getLast();
-                    int position = last.start() + last.count();   // the drawn token's absolute position
                     GpuBuffer from = logits;
                     if (bias != null) {
                         if (uploadBias) e.upload(logitBias, bias.deviceBytes());
@@ -1012,8 +1063,12 @@ final class MetalGraph implements AutoCloseable {
                         from = biased;
                     }
                     if (stepFence != null && deviceToken) awaitStepInFlight();
-                    sampler.encode(e, from, token, Sampler.Shape.of(1, VOCAB), List.of(new Sampler.Draw(draw, position)));
-                    try (var t = token.slice(0, 4)) { drawn = e.download(t); }
+                    // the token drawn after output row r takes absolute position start + r + 1 (C2.7): for a one-row draw
+                    // (the last row), the sequence length after the append; for a verify pass, each row's next position
+                    var draws = new Sampler.Draw[g];
+                    for (int j = 0; j < g; j++) draws[j] = new Sampler.Draw(draw, last.start() + outputs[g0 + j] + 1);
+                    sampler.encode(e, from, token, Sampler.Shape.of(g, VOCAB), List.of(draws));
+                    try (var t = token.slice(0, 4L * g)) { drawn = e.download(t); }
                 }
             }
             long signal = stepSignal + 1;
@@ -1021,6 +1076,7 @@ final class MetalGraph implements AutoCloseable {
             var submission = device.queue().submit(e);
             submitted = true;
             if (stepFence != null) stepSignal = signal;
+            if (draw != null) drawnRows = outputs.length;
             return new Pending(e, submission, reads, drawn, finiteRead, bias, uploadBias, profiled, count, outputs.length, started);
         } finally {
             if (!submitted) e.close();
@@ -1039,13 +1095,17 @@ final class MetalGraph implements AutoCloseable {
         if (check && p.finiteRead != null && !finite(p.finiteRead))
             throw new IllegalStateException("Non-finite logits at a biased draw: C2.7's bias order holds only for finite logits");
         if (p.uploadBias) loadedBias = p.bias;
-        int drawnToken = p.drawn != null ? ByteBuffer.wrap(p.drawn.bytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(0) : -1;
+        int[] drawnTokens = new int[0];
+        if (p.drawn != null) {   // a draw's readback: one token per output row
+            drawnTokens = new int[p.outputs];
+            ByteBuffer.wrap(p.drawn.bytes()).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(drawnTokens);
+        }
         long gpuNs = p.submission.gpuTime().map(Duration::toNanos).orElse(-1L);
         var dispatches = p.profiled ? p.submission.dispatchTimings().stream()
                 .map(d -> new LlamaModel.DispatchTime(d.label() == null ? "" : d.label(), d.time().toNanos())).toList()
                 : List.<LlamaModel.DispatchTime>of();
         lastStep = new LlamaModel.StepTiming(p.count, p.outputs, System.nanoTime() - p.started, gpuNs, dispatches);
-        return new Outcome(result, drawnToken);
+        return new Outcome(result, drawnTokens);
     }
     @Override public void close() {
         if (dense != null) dense.close();

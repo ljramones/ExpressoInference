@@ -554,6 +554,7 @@ public final class LlamaModel implements AutoCloseable {
         private final PrefillPrecision precision;
         private PendingQuestion pending;
         private GenerationTiming lastGeneration;
+        private Speculation.Stats lastSpeculation;
         private final long seed;
         private int forks;
 
@@ -691,7 +692,7 @@ public final class LlamaModel implements AutoCloseable {
          * The checkpoint end-of-text, end-of-message, and end-of-turn tokens always stop, and applications may supply additional stop token IDs.
          */
         public int[] generate(int[] prompt, int maxNewTokens, double temperature, long seed, int... extraStops) {
-            return generate(prompt, maxNewTokens, temperature, seed, null, extraStops);
+            return generate(prompt, maxNewTokens, temperature, seed, (LogitBias) null, extraStops);
         }
 
         /**
@@ -828,6 +829,204 @@ public final class LlamaModel implements AutoCloseable {
             var step = graph.lastStep();
             gpu[i] = step.gpuNs();
             if (!step.dispatches().isEmpty()) dispatches.add(step.dispatches());
+        }
+
+        /**
+         * As {@link #generate(int[], int, double, long, int...)} with prompt-lookup speculation (Phase 4): the same tokens
+         * and the same KV, bit for bit, in fewer passes when drafts are accepted. After each drawn token, the drafter
+         * proposes up to {@code spec.maxDraft()} tokens from the generation's context (the prompt and the tokens drawn so
+         * far); one verify pass of at most 16 rows appends the pending token and the drafts and draws a token after every
+         * row, each keyed on its absolute position (C2.7), exactly as plain generation draws there. Drafts are accepted
+         * while they equal the draws; the first draw that differs (or the one after the last draft) is the next token, and
+         * the rejected drafts' KV is truncated (the pages the session held before the pass, an admission's among them,
+         * stay). Stops and the token limit end it where plain generation ends, with the same KV.
+         * <p>
+         * With no draft, a step is plain generation's one-row decode step, and while the drafter has nothing the steps are
+         * pipelined under Phase 3b's rules (see the plain loop). When the drafter finds drafts while a step is already in
+         * flight, that step completes as a plain step (it draws the token the first draft guessed), and the drafter looks
+         * again before the next step. A verify pass runs with no step in flight. A pass whose pages wouldn't fit under the
+         * KV ceiling isn't made: that step runs plain.
+         * <p>
+         * {@link #lastGeneration()}: {@code stepGpuNs} gives the GPU time of the step that drew each token; the tokens a
+         * verify pass drew share it, the first carrying it and the others 0. {@link #lastSpeculation()} reports the verify
+         * passes, drafts and acceptances. Off unless called with a Speculation; no logit bias.
+         */
+        public int[] generate(int[] prompt, int maxNewTokens, double temperature, long seed, Speculation spec, int... extraStops) {
+            Objects.requireNonNull(spec, "spec");
+            synchronized (LlamaModel.this) {
+                usable();
+                if (maxNewTokens<0 || maxNewTokens>(long)capacity-sequence.tokens()-prompt.length)
+                    throw new IllegalArgumentException("Generation exceeds remaining context");
+                if (!Double.isFinite(temperature) || temperature < 0) throw new IllegalArgumentException("Invalid temperature");
+                var settings = temperature == 0 ? org.dynamisengine.nn.gpu.primitives.Sampler.Settings.greedy()
+                        : new org.dynamisengine.nn.gpu.primitives.Sampler.Settings((float) temperature, 0, 1f, seed);
+                int[] stops=extraStops.clone();
+                for(int token:stops) checkId(token);
+                Arrays.sort(stops);
+                int[] ids=prompt.clone();
+                checkRequest(ids, new int[0], capacity-sequence.tokens());
+                long start=System.nanoTime();
+                var state=new Speculating(spec, settings, stops, ids, maxNewTokens);
+                try {
+                    if (maxNewTokens == 0) { appendTo(sequence, ids, new int[0], MetalGraph.BATCH); return new int[0]; }
+                    state.run();
+                    return Arrays.copyOf(state.tokens, state.count);
+                } catch (RuntimeException | Error failure) {
+                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+                    // As append: a failed command can leave the GPU or reserved KV pages partially advanced.
+                    try {
+                        if (sessions.size() > 1 && isolatedFailure(failure)) close();
+                        else LlamaModel.this.close();
+                    }
+                    catch (RuntimeException | Error closing) { failure.addSuppressed(closing); }
+                    throw failure;
+                } finally {
+                    lastGeneration=state.timing(start);
+                    lastSpeculation=new Speculation.Stats(state.passes, state.drafted, state.accepted);
+                }
+            }
+        }
+
+        /** What this session's last speculative {@link #generate} did, or null before the first. */
+        public Speculation.Stats lastSpeculation() { synchronized (LlamaModel.this) { requireLive(); return lastSpeculation; } }
+
+        /** One speculative generate(): the drafter's context, the tokens drawn and their timing, the verify counters. */
+        private final class Speculating {
+            private final Speculation spec;
+            private final org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings;
+            private final int[] stops, ids, tokens, context;
+            private final long[] selected, gpu;
+            private final List<List<DispatchTime>> dispatches = new ArrayList<>();
+            private int count, known, passes, drafted, accepted;
+
+            Speculating(Speculation spec, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings, int[] stops, int[] ids, int maxNewTokens) {
+                this.spec = spec;
+                this.settings = settings;
+                this.stops = stops;
+                this.ids = ids;
+                tokens = new int[maxNewTokens];
+                selected = new long[maxNewTokens];
+                gpu = new long[maxNewTokens];
+                context = Arrays.copyOf(ids, ids.length + maxNewTokens);   // the drafter's view: the prompt, then the drawn tokens
+                known = ids.length;
+            }
+
+            GenerationTiming timing(long start) {
+                long[] gaps=new long[Math.max(0,count-1)];
+                for (int i=1;i<count;i++) gaps[i-1]=selected[i]-selected[i-1];
+                return new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps, Arrays.copyOf(gpu, count), dispatches);
+            }
+
+            /** Records a drawn token; true when generation ends at it (an end-of-generation or stop token, or the limit). */
+            private boolean emit(int token) {
+                selected[count]=System.nanoTime();
+                tokens[count++]=token;
+                context[known++]=token;
+                return isEndOfGeneration(token) || Arrays.binarySearch(stops,token)>=0 || count==tokens.length;
+            }
+
+            /**
+             * The drafts after the tokens drawn so far: never past the tokens still to draw or the context, and none when
+             * the verify pass's pages wouldn't fit under the KV ceiling (that step runs plain, as plain generation's would).
+             */
+            private int[] drafts() {
+                int limit=Math.min(tokens.length-count-1, capacity-sequence.tokens()-1);
+                int[] drafts=spec.propose(context, known, Math.min(limit, spec.maxDraft()));
+                return drafts.length == 0 || graph.fits(sequence, 1 + drafts.length) ? drafts : new int[0];
+            }
+
+            void run() {
+                boolean pipelined = graph.pipelining(), reconstruct = precision.reconstructs();
+                MetalGraph.Pending current = null, next = null;
+                int token = -1;
+                aheadSteps = 0;
+                try {
+                    if (pipelined) {
+                        int last=(ids.length-1)/MetalGraph.BATCH*MetalGraph.BATCH;
+                        if (last>0) appendTo(sequence, Arrays.copyOf(ids,last), new int[0], MetalGraph.BATCH);
+                        current = graph.submitDraw(sequence, ids, last, ids.length-last, settings, reconstruct, null);
+                    } else {
+                        token = draw(ids, settings, null);
+                        noteStep(gpu, dispatches, 0);
+                    }
+                    boolean ahead = true;   // the drafter had nothing at the last token: a one-row step may go ahead
+                    while (true) {
+                        if (current != null) {
+                            // a one-row step draws the next token; the one after goes ahead under rules 1 and 2
+                            if (ahead && count + 1 < tokens.length && !graph.pagePending(sequence)) {
+                                next = graph.submitDrawFromDevice(sequence, settings, null);
+                                aheadSteps++;
+                            }
+                            var completing = current;
+                            current = null;   // completeDraw closes it, whether or not it throws
+                            token = graph.completeDraw(completing);
+                            noteStep(gpu, dispatches, count);
+                        }
+                        if (emit(token)) {
+                            if (next != null) {   // rule 3: its KV write is the stop token's append
+                                var discarded = next;
+                                next = null;
+                                graph.discard(discarded);
+                            } else {
+                                appendTo(sequence, new int[]{token}, new int[0], MetalGraph.BATCH);   // into KV, no head
+                            }
+                            return;
+                        }
+                        int[] drafts = drafts();
+                        ahead = drafts.length == 0;
+                        if (next != null) {
+                            // the step in flight appends token and draws the token the first draft guesses: it completes
+                            // as a plain step, nothing goes ahead of it while there are drafts, and the drafter looks again
+                            current = next;
+                            next = null;
+                        } else if (drafts.length > 0) {
+                            token = verify(token, drafts);
+                            if (token < 0) return;   // an accepted draft ended the generation
+                        } else if (pipelined) {
+                            // after a verify pass or a drain (rule 1): the input comes from the host, as plain generation's
+                            current = graph.submitDraw(sequence, new int[]{token}, 0, 1, settings, reconstruct, null);
+                        } else {
+                            token = draw(new int[]{token}, settings, null);
+                            noteStep(gpu, dispatches, count);
+                        }
+                    }
+                } catch (RuntimeException | Error failure) {
+                    // a step still in flight completes before the failure propagates (and the session is closed)
+                    for (var pending : new MetalGraph.Pending[] {current, next}) {
+                        if (pending == null) continue;
+                        try { graph.discard(pending); } catch (RuntimeException | Error ignored) { failure.addSuppressed(ignored); }
+                    }
+                    throw failure;
+                }
+            }
+
+            /**
+             * One verify pass, with no step in flight: appends {@code token} (drawn, not yet in KV) and {@code drafts}, and
+             * draws after every row. Records the accepted drafts and returns the next token (drawn, not yet in KV or
+             * recorded), or -1 when an accepted draft ended the generation.
+             */
+            private int verify(int token, int[] drafts) {
+                int base=sequence.tokens(), pages=sequence.pages().length;
+                int[] pass=new int[1+drafts.length];
+                pass[0]=token;
+                System.arraycopy(drafts, 0, pass, 1, drafts.length);
+                int[] drawn=graph.appendAndDrawRows(sequence, pass, 0, pass.length, settings, precision.reconstructs());
+                noteStep(gpu, dispatches, count);   // the pass's GPU time goes to the first token it drew
+                passes++;
+                drafted+=drafts.length;
+                int a=0;
+                while (a<drafts.length && drawn[a]==drafts[a]) a++;
+                accepted+=a;
+                // accepted drafts are the draws at their positions: record them, stopping where plain generation would
+                for (int k=0;k<a;k++) {
+                    if (emit(drafts[k])) {
+                        graph.rollback(sequence, base+1+k+1, pages);   // token and drafts 0..k stay in KV, as plain generation leaves them
+                        return -1;
+                    }
+                }
+                graph.rollback(sequence, base+1+a, pages);   // drop the rejected drafts' KV
+                return drawn[a];
+            }
         }
 
         /** Appends ids (prefill form) and draws the next token on the device from the last one's logits. */
