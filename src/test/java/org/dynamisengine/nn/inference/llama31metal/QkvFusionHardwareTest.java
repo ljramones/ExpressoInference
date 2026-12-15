@@ -27,7 +27,7 @@ class QkvFusionHardwareTest {
     }
 
     private static List<float[]> decode(Path file, LlamaModel.NumericMode mode, boolean fused, int[] layers) throws Exception {
-        if (fused) System.setProperty(MetalGraph.FUSED_QKV_PROPERTY, "true");
+        System.setProperty(MetalGraph.FUSED_QKV_PROPERTY, Boolean.toString(fused));   // explicit both ways: the default is on
         try (var model = LlamaModel.open(file, 4096, mode); var s = model.session()) {
             Field g = LlamaModel.class.getDeclaredField("graph");
             g.setAccessible(true);

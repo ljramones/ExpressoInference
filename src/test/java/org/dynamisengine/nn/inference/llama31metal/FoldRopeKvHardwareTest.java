@@ -121,8 +121,8 @@ class FoldRopeKvHardwareTest {
             assertSameRun(mode + " fold, stacked q|k|v", stacked, stackedFold);
             var fallback = run(file, mode, Map.of(fused, "true", fold, "fallback"), 0, 32, 0);
             assertSameRun(mode + " fallback, stacked q|k|v", stacked, fallback);
-            var apart = run(file, mode, Map.of(), 0, 0, 0);
-            var apartFold = run(file, mode, Map.of(fold, "true"), 32, 0, 3 * 32);
+            var apart = run(file, mode, Map.of(fused, "false"), 0, 0, 0);   // explicit: the stacked q|k|v is the default
+            var apartFold = run(file, mode, Map.of(fused, "false", fold, "true"), 32, 0, 3 * 32);
             assertSameRun(mode + " fold, q, k and v apart", apart, apartFold);
             assertSameRun(mode + " stacked against apart", stacked, apart);
             // the library refuses: every layer runs the separate dispatches though the fold is requested

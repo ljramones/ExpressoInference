@@ -462,11 +462,21 @@ final class MetalGraph implements AutoCloseable {
         bytes.asFloatBuffer().put(data);
         return upload(bytes.array());
     }
+    private static boolean fusedQkvEnabled() {
+        String v = System.getProperty(FUSED_QKV_PROPERTY, "true").trim().toLowerCase(java.util.Locale.ROOT);
+        return switch (v) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException(FUSED_QKV_PROPERTY + " must be true or false: " + v);
+        };
+    }
+
     /**
-     * Phase 3 prototype ({@value #FUSED_QKV_PROPERTY}=true): q, k and v stacked into one 6,144-row weight, read by one
+     * Phase 3 (on by default since 2026-12-14; {@value #FUSED_QKV_PROPERTY}=false turns it off): q, k
+     * and v stacked into one 6,144-row weight, read by one
      * SKINNY dispatch per single-row decode step. Each row keeps its C2.1 order (it depends on k, not on n or on the
      * other rows), so the bits can't change; the test compares them with the unfused path. Layers whose q, k and v differ
-     * in format (a Q6_K v) stay unfused. No timing claims: prototype only.
+     * in format (a Q6_K v) stay unfused. The Phase 3 ladders kept it.
      */
     private Weight fusedQkv(String b) {
         if (!fusedQkvEnabled) return null;
@@ -496,9 +506,9 @@ final class MetalGraph implements AutoCloseable {
     static final String QKV_NORM_PROPERTY = "expresso.qkvNorm";
     private final boolean qkvNorm = Boolean.getBoolean(QKV_NORM_PROPERTY);
     static final String FUSED_QKV_PROPERTY = "expresso.fusedQkv";
-    private final boolean fusedQkvEnabled = Boolean.getBoolean(FUSED_QKV_PROPERTY);
+    private final boolean fusedQkvEnabled = fusedQkvEnabled();
     private int fusedLayers;
-    /** Layers whose q|k|v run as one dispatch (prototype; 0 unless the property is set). */
+    /** Layers whose q|k|v run as one dispatch (16 by default; 0 with {@value #FUSED_QKV_PROPERTY}=false). */
     int fusedQkvLayers() { return fusedLayers; }
 
     private Weight weight(String name,int rows,int cols) {

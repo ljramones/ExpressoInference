@@ -26,14 +26,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class EagerPipelinesHardwareTest {
     static final int STEPS = 128;
 
-    /** The flag sets: the defaults, the integration's "everything on", the fold apart, the fallback, ladder B's two. */
+    /** The flag sets: the defaults (the stacked q|k|v on since 2026-12-14), the integration's "everything on", the fold apart, the
+     * fallback, ladder B's two, and the old default (q, k and v apart). */
     static final List<Map<String, String>> FLAGS = List.of(
             Map.of(),
             Map.of("expresso.fusedQkv", "true", "expresso.foldRopeKv", "true"),
-            Map.of("expresso.foldRopeKv", "true"),
-            Map.of("expresso.foldRopeKv", "fallback"),
+            Map.of("expresso.fusedQkv", "false", "expresso.foldRopeKv", "true"),
+            Map.of("expresso.fusedQkv", "false", "expresso.foldRopeKv", "fallback"),
             Map.of("expresso.qkvSingle", "q6v", "expresso.fusedQkv", "true"),
-            Map.of("expresso.qkvNorm", "true"));
+            Map.of("expresso.qkvNorm", "true"),
+            Map.of("expresso.fusedQkv", "false"));   // the pre-2026-12-14 default (q, k and v apart)
 
     private static int[] prompt(int n, long seed) {
         var r = new SplittableRandom(seed);
