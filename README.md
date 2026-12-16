@@ -62,6 +62,7 @@ Why: in Phase 2b's overnight run, display-on runs were 2.3% slower at 32K, and b
 | 4 | Prompt-lookup speculation (with shared-read attention and a GPU-resident verify loop) | Planned | ~2026-12-21 |
 | — | Load time (a parallel repack, then a repacked-weight cache; alongside Phase 4) | Planned | ~2026-12-19 |
 | 5 | General Llama-family loading from GGUF | Planned | ~2026-12-23 |
+| 5b | Engine API for Barista (5b-1, after Phase 4) and chat rendering (5b-2, with Phase 5) | Planned | Open |
 | 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-26 |
 | 7 | Batching and serving | Planned | ~2026-12-30 |
 | 7b | Prompt processing and time to first token | Planned | ~2027-01-02 |
