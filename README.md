@@ -101,23 +101,24 @@ The engine is built from scratch in Java: its own GPU runtime over Metal and Vul
 
 | Artifact | Coordinate |
 |---|---|
-| Engine | `org.dynamisengine:expresso-inference:0.3.0` (GitHub release [`v0.3.0`](https://github.com/ljramones/ExpressoInference/releases/tag/v0.3.0); [release notes](docs/release-notes-0.3.0.md); 0.2.0: [notes](docs/release-notes-0.2.0.md); 0.1.0: [notes](docs/release-notes-0.1.0.md)) |
+| Engine | `org.dynamisengine:expresso-inference:0.4.0` (GitHub release [`v0.4.0`](https://github.com/ljramones/ExpressoInference/releases/tag/v0.4.0); [release notes](docs/release-notes-0.4.0.md); 0.3.0: [notes](docs/release-notes-0.3.0.md); 0.2.0: [notes](docs/release-notes-0.2.0.md); 0.1.0: [notes](docs/release-notes-0.1.0.md)) |
 | JPMS automatic module | `org.dynamisengine.expresso.inference` |
 | Java package | `org.dynamisengine.nn.inference.llama31metal` (unchanged from NNJava) |
 
-A consumer declares only the engine. Maven resolves the runtime transitively. Install the runtime bundles first (as `.github/scripts/install-bundles.sh` does), then the engine's bundle from the GitHub release: `sh install.sh` inside `expresso-inference-0.3.0-maven.zip`, after checking its SHA-256 against the release's `SHA256SUMS`.
+A consumer declares only the engine. Maven resolves the runtime transitively. Install the runtime bundles first (as `.github/scripts/install-bundles.sh` does), then the engine's bundle from the GitHub release: `sh install.sh` inside `expresso-inference-0.4.0-maven.zip`, after checking its SHA-256 against the release's `SHA256SUMS`.
 
 | Runtime dependency | Version | Source |
 |---|---|---|
 | `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | `0.2.1` | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.2.1` (LLM kernels shared with NNJava) |
 | `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | `2.1.0` | DynamisGPU GitHub release `v2.1.0`; qualification in [docs/runtime.md](docs/runtime.md) |
 | `org.dynamisengine:vectrix-core` | `5.0.0` | Vectrix GitHub release `v5.0.0` |
+| `org.dynamisengine:burr` | `0.1.0` | [Burr](https://github.com/ljramones/Burr) GitHub release `v0.1.0` (the Llama 3.1 tokenizer shared with NNJava; since 0.4.0) |
 
 ```xml
 <dependency>
   <groupId>org.dynamisengine</groupId>
   <artifactId>expresso-inference</artifactId>
-  <version>0.3.0</version>
+  <version>0.4.0</version>
 </dependency>
 ```
 
@@ -148,7 +149,7 @@ After packaging, the public text example runs from this directory:
 
 ```sh
 mvn package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-cp.txt
-EXPRESSO_CP="target/expresso-inference-0.3.0.jar:$(cat target/runtime-cp.txt)"
+EXPRESSO_CP="target/expresso-inference-0.4.0.jar:$(cat target/runtime-cp.txt)"
 java --enable-native-access=ALL-UNNAMED -cp "$EXPRESSO_CP" examples/Generate.java "$GGUF" "The largest planet is"
 ```
 
@@ -205,7 +206,7 @@ The first baseline, recorded on an M4 Max on 2026-12-09, is in [bench/results/20
 
 `LlamaModel.lastStep()` reports the most recent step's rows, wall time and GPU time (from the device's timestamps), and, while `profileDispatches(true)` is on, each dispatch's GPU time. `kvUsage()` reports the shared KV pool's pages in use and its high-water mark. `Session.lastGeneration()` reports the last `generate` call's time to first token, inter-token gaps and per-step GPU time. None of them changes a result.
 
-Since 0.3.0, metrics are off by default and switch on with `-Dexpresso.metrics=true` or `model.collectMetrics(true)` between requests: `model.metrics()` returns running totals (prefill and decode time, bytes read and the fraction of the memory floor reached, slow steps, KV pages, admissions and refusals) and the last step, `Session.lastRequest()` the last request's figures, and five JFR events (`org.dynamisengine.expresso.Prefill`, `DecodeStep`, `Sampler`, `KvGrowth`, `Admission`) are recorded while a JFR recording enables them. `Session.lastReceipt()` returns a reproducibility receipt for the last request: engine and contract versions, numeric mode, sampling settings, execution settings and a digest of the prompt. Metrics read only values the host already holds after each step; with metrics on, the four frozen captures are byte-identical and the overhead is +0.069% of a 4K step.
+Since 0.3.0, metrics are off by default and switch on with `-Dexpresso.metrics=true` or `model.collectMetrics(true)` between requests: `model.metrics()` returns running totals (prefill and decode time, bytes read and the fraction of the memory floor reached, slow steps, KV pages, admissions and refusals) and the last step, `Session.lastRequest()` the last request's figures, and five JFR events (`org.dynamisengine.expresso.Prefill`, `DecodeStep`, `Sampler`, `KvGrowth`, `Admission`) are recorded while a JFR recording enables them. `Session.lastReceipt()` returns a reproducibility receipt for the last request: engine and contract versions, numeric mode, sampling settings, execution settings, a digest of the prompt and, since 0.4.0, the tokenizer's identity (the GGUF tokenizer digest, the Burr version loaded and Burr's definition digest). Metrics read only values the host already holds after each step; with metrics on, the four frozen captures are byte-identical and the overhead is +0.069% of a 4K step.
 
 ## Hardware comparison through the packaged API
 
