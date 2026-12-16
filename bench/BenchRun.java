@@ -118,6 +118,7 @@ public final class BenchRun {
                     long[] cycleNs = new long[cycles];
                     long gpuTotal = 0;
                     var stepWall = new ArrayList<Long>();
+                    var stepGpu = new ArrayList<Long>();
                     for (int c = 0; c < cycles; c++) {
                         session.truncate(depth);
                         long began = System.nanoTime();
@@ -128,6 +129,7 @@ public final class BenchRun {
                             long gpu = model.lastStep().gpuNs();
                             steps.write((c + 1) + "," + (depth + i) + "," + wall + "," + gpu + "\n");
                             stepWall.add(wall);
+                            stepGpu.add(gpu);
                             gpuTotal += gpu;
                             if (c == 0 && (i == 0 || i == decode / 2 || i == decode - 1)) probes.put(depth + i, dump(out, depth + i, logits));
                             else if (c > 0 && probes.containsKey(depth + i) && !probes.get(depth + i).equals(sha(logits)))
@@ -137,11 +139,12 @@ public final class BenchRun {
                     }
                     long totalNs = Arrays.stream(cycleNs).sum();
                     long tokens = (long) cycles * decode;
-                    summary.put("decode", Map.of("path", "session.decode(), teacher-forced, full logits read back each token (secondary figure)",
-                            "cycles", cycles, "tokens", tokens, "tok_s", tokens * 1e9 / totalNs,
-                            "ms_per_token", ms(totalNs) / tokens, "gpu_ms_per_token", gpuTotal / 1e6 / tokens,
-                            "cycle_tok_s", Arrays.stream(cycleNs).mapToDouble(ns -> decode * 1e9 / ns).boxed().toList(),
-                            "step_ms_p50", ms(percentile(stepWall, 50)), "step_ms_p95", ms(percentile(stepWall, 95))));
+                    summary.put("decode", Map.ofEntries(Map.entry("path", "session.decode(), teacher-forced, full logits read back each token (secondary figure)"),
+                            Map.entry("cycles", cycles), Map.entry("tokens", tokens), Map.entry("tok_s", tokens * 1e9 / totalNs),
+                            Map.entry("ms_per_token", ms(totalNs) / tokens), Map.entry("gpu_ms_per_token", gpuTotal / 1e6 / tokens),
+                            Map.entry("gpu_ms_p50", ms(percentile(stepGpu, 50))), Map.entry("slow_steps", slow(stepGpu)),
+                            Map.entry("cycle_tok_s", Arrays.stream(cycleNs).mapToDouble(ns -> decode * 1e9 / ns).boxed().toList()),
+                            Map.entry("step_ms_p50", ms(percentile(stepWall, 50))), Map.entry("step_ms_p95", ms(percentile(stepWall, 95)))));
                 }
                 summary.put("probe_logits_sha256", probes);
 
@@ -151,11 +154,16 @@ public final class BenchRun {
                 if (generationCycles > 0) {
                     var gaps = new ArrayList<Long>();
                     var firsts = new ArrayList<Long>();
+                    var genGpu = new ArrayList<Long>();
                     long tokens = 0, ns = 0;
                     session.truncate(depth - 1);
                     session.generate(new int[]{ids[depth - 1]}, decode, 0.7, 16999L);
-                    try (var gen = Files.newBufferedWriter(out.resolve("generation.csv"))) {
+                    try (var gen = Files.newBufferedWriter(out.resolve("generation.csv"));
+                         var genSteps = Files.newBufferedWriter(out.resolve("generation-steps.csv"))) {
                         gen.write("cycle,seed,tokens,first_token_ns,wall_ns\n");
+                        // Phase 3 (the maintainer, 2026-12-13): each drawing step's GPU time and key count; step i appends
+                        // position depth - 1 + i, so it attends depth + i keys; gap_ns is the wall time since the previous token.
+                        genSteps.write("cycle,index,keys,gap_ns,gpu_ns\n");
                         for (int c = 0; c < generationCycles; c++) {
                             session.truncate(depth - 1);
                             long seed = 17000L + c;
@@ -163,18 +171,24 @@ public final class BenchRun {
                             int[] made = session.generate(new int[]{ids[depth - 1]}, decode, 0.7, seed);
                             long wall = System.nanoTime() - t;
                             var timing = session.lastGeneration();
-                            for (long g : timing.interTokenNs()) gaps.add(g);
+                            long[] gapNs = timing.interTokenNs(), gpuNs = timing.stepGpuNs();
+                            for (long g : gapNs) gaps.add(g);
+                            for (long g : gpuNs) genGpu.add(g);
+                            for (int i = 0; i < gpuNs.length; i++)
+                                genSteps.write((c + 1) + "," + i + "," + (depth + i) + "," + (i == 0 ? -1 : gapNs[i - 1]) + "," + gpuNs[i] + "\n");
                             firsts.add(timing.timeToFirstTokenNs());
                             tokens += made.length;
                             ns += wall;
                             gen.write((c + 1) + "," + seed + "," + made.length + "," + timing.timeToFirstTokenNs() + "," + wall + "\n");
                         }
                     }
-                    summary.put("generation", Map.of("path", "generate(): device sampler (C2.7, T 0.7), only the token read back; one untimed cycle first",
-                            "cycles", generationCycles, "tokens", tokens, "tok_s", tokens * 1e9 / ns,
-                            "inter_token_ms_p50", gaps.isEmpty() ? -1 : ms(percentile(gaps, 50)),
-                            "inter_token_ms_p95", gaps.isEmpty() ? -1 : ms(percentile(gaps, 95)),
-                            "first_token_ms_p50", ms(percentile(firsts, 50))));
+                    summary.put("generation", Map.ofEntries(Map.entry("path", "generate(): device sampler (C2.7, T 0.7), only the token read back; one untimed cycle first"),
+                            Map.entry("cycles", generationCycles), Map.entry("tokens", tokens), Map.entry("tok_s", tokens * 1e9 / ns),
+                            Map.entry("inter_token_ms_p50", gaps.isEmpty() ? -1 : ms(percentile(gaps, 50))),
+                            Map.entry("inter_token_ms_p95", gaps.isEmpty() ? -1 : ms(percentile(gaps, 95))),
+                            Map.entry("first_token_ms_p50", ms(percentile(firsts, 50))),
+                            Map.entry("gpu_ms_per_token", genGpu.stream().mapToLong(Long::longValue).sum() / 1e6 / genGpu.size()),
+                            Map.entry("gpu_ms_p50", ms(percentile(genGpu, 50))), Map.entry("slow_steps", slow(genGpu))));
                 }
 
                 if (profile) {
@@ -197,6 +211,68 @@ public final class BenchRun {
                                     + String.format(Locale.ROOT, "%.3f", e.getValue()[0] / 1e3 / decode) + "\n");
                     }
                 }
+                // Phase 3: one profiled generate() cycle, by label ("head/..." and "final-norm/..." carry their own labels).
+                if (profile && generationCycles > 0) {
+                    session.truncate(depth - 1);
+                    model.profileDispatches(true);
+                    long profiledStart = System.nanoTime();
+                    session.generate(new int[]{ids[depth - 1]}, decode, 0.7, 16998L);
+                    long profiledWall = System.nanoTime() - profiledStart;
+                    model.profileDispatches(false);
+                    var steps = session.lastGeneration().stepDispatches();
+                    // Phase 3 (the maintainer, 2026-12-14, item 1): the instrumentation cost, profiled against unprofiled
+                    // for the same arm. The profiled cycle's wall time and each step's gap and GPU time, as generation-steps.csv.
+                    try (var ps = Files.newBufferedWriter(out.resolve("generation-profile-steps.csv"))) {
+                        var timing = session.lastGeneration();
+                        long[] gapNs = timing.interTokenNs(), gpuNs = timing.stepGpuNs();
+                        ps.write("# wall_ns " + profiledWall + ", tokens " + gpuNs.length + "\n");
+                        ps.write("index,keys,gap_ns,gpu_ns,dispatch_gpu_ns\n");
+                        for (int i = 0; i < gpuNs.length; i++) {
+                            long sum = 0;
+                            if (i < steps.size()) for (var d : steps.get(i)) sum += d.gpuNs();
+                            ps.write(i + "," + (depth + i) + "," + (i == 0 ? -1 : gapNs[i - 1]) + "," + gpuNs[i] + "," + sum + "\n");
+                        }
+                    }
+                    var totals = new TreeMap<String, long[]>();
+                    for (var step : steps)
+                        for (var d : step) {
+                            long[] t = totals.computeIfAbsent(d.label().replaceAll("[0-9]+", "#"), k -> new long[2]);
+                            t[0] += d.gpuNs();
+                            t[1]++;
+                        }
+                    try (var p = Files.newBufferedWriter(out.resolve("generation-profile.csv"))) {
+                        p.write("label,dispatches,total_ns,per_step_us\n");
+                        for (var e : totals.entrySet())
+                            p.write(e.getKey() + "," + e.getValue()[1] + "," + e.getValue()[0] + ","
+                                    + String.format(Locale.ROOT, "%.3f", e.getValue()[0] / 1e3 / steps.size()) + "\n");
+                    }
+                }
+
+                // Phase 3 (the maintainer, 2026-12-13): the post-prefill clock transient is tracked, not settled away. A
+                // request as an application makes it, last in the process so it perturbs nothing above: generate() over the
+                // whole DEPTH-token prompt from an empty session. Time to first token includes the prompt; every later
+                // token's gap and GPU time go to request-steps.csv. -Dbench.request=false skips it.
+                if (generationCycles > 0 && Boolean.parseBoolean(System.getProperty("bench.request", "true"))) {
+                    session.truncate(0);
+                    long began = System.nanoTime();
+                    session.generate(Arrays.copyOf(ids, depth), decode, 0.7, 18000L);
+                    long wall = System.nanoTime() - began;
+                    var timing = session.lastGeneration();
+                    long[] gapNs = timing.interTokenNs(), gpuNs = timing.stepGpuNs();
+                    try (var r = Files.newBufferedWriter(out.resolve("request-steps.csv"))) {
+                        r.write("index,keys,gap_ns,gpu_ns\n");
+                        for (int i = 0; i < gpuNs.length; i++)
+                            r.write(i + "," + (depth + i) + "," + (i == 0 ? -1 : gapNs[i - 1]) + "," + gpuNs[i] + "\n");
+                    }
+                    var gpuList = Arrays.stream(gpuNs).skip(1).boxed().toList();
+                    var gapList = Arrays.stream(gapNs).boxed().toList();
+                    summary.put("request", Map.of("path", "generate() over the whole prompt from an empty session (an application's request), last in the process",
+                            "tokens", gpuNs.length, "wall_ms", ms(wall), "first_token_ms", ms(timing.timeToFirstTokenNs()),
+                            "first16_gap_ms_mean", ms((long) gapList.stream().limit(16).mapToLong(Long::longValue).average().orElse(-1)),
+                            "last64_gap_ms_mean", ms((long) gapList.stream().skip(Math.max(0, gapList.size() - 64)).mapToLong(Long::longValue).average().orElse(-1)),
+                            "gpu_ms_p50", gpuList.isEmpty() ? -1 : ms(percentile(gpuList, 50)), "slow_steps", gpuList.isEmpty() ? 0 : slow(gpuList)));
+                }
+
                 var kv = model.kvUsage();
                 summary.put("kv", Map.of("page_tokens", kv.pageTokens(), "pool_pages", kv.poolPages(),
                         "high_water_pages", kv.highWaterPages(), "high_water_mib", kv.highWaterPages() * 64L * 131072 / 1048576.0));
@@ -217,6 +293,12 @@ public final class BenchRun {
             ids[i] = Integer.parseInt(f[1]);
         }
         return ids;
+    }
+
+    /** Steps whose GPU time exceeds 105% of the median (the 2b overnight rule for slow-step bursts). */
+    private static long slow(List<Long> gpu) {
+        long median = percentile(gpu, 50);
+        return gpu.stream().filter(g -> g > median * 1.05).count();
     }
 
     private static long percentile(List<Long> values, int p) {

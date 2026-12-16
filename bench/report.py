@@ -357,6 +357,11 @@ def main():
             prof[(tier, int(depth))] = (summary(out, r), {l[0]: float(l[3]) for l in rows})
     if prof and inventory:
         kinds = {'qgemm.skinny': ('attn_q', 'attn_output', 'output'), 'qgemm.skinny.q#k.kv': ('attn_k', 'attn_v'),
+                 # Phase 3: DMK's one-row SKINNY entry (labels qgemm.skinny1.q4k / .q6k) serves the same projections
+                 'qgemm.skinny#.q#k': ('attn_q', 'attn_output', 'output'),
+                 # Phase 3: the RoPE + KV-write fold's projections (-Dexpresso.foldRopeKv=true)
+                 'qgemm.skinny#.q#k.fold': ('attn_q',), 'qgemm.skinny.q#k.kv.fold-k': ('attn_k',),
+                 'qgemm.skinny.q#k.kv.fold-v': ('attn_v',),
                  'qgemm.skinny.q#k.fused-up-gate': ('ffn_up', 'ffn_gate'), 'qgemm.skinny.q#k.down': ('ffn_down',),
                  # the reproducible tier runs every projection, including the vocabulary head, through TILED
                  'qgemm.tiled': ('attn_q', 'attn_k', 'attn_v', 'attn_output', 'ffn_up', 'ffn_gate', 'ffn_down', 'output')}

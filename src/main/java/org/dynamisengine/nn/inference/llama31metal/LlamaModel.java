@@ -65,10 +65,24 @@ public final class LlamaModel implements AutoCloseable {
     /**
      * Timing of a session's last {@link Session#generate}: from the call to the first selected token (prompt
      * processing plus selection), then between consecutive selected tokens.
+     * <p>
+     * {@code stepGpuNs[i]} is the GPU time of the step that drew token i, from the device's timestamps (-1 without them).
+     * For token 0 that is the prompt's last pass only, not the prefill passes before it. {@code stepDispatches} holds
+     * each such step's per-dispatch times while {@link LlamaModel#profileDispatches(boolean)} is on, and is empty otherwise.
      */
-    public record GenerationTiming(long timeToFirstTokenNs, long[] interTokenNs) {
-        public GenerationTiming { interTokenNs = interTokenNs.clone(); }
+    public record GenerationTiming(long timeToFirstTokenNs, long[] interTokenNs, long[] stepGpuNs,
+                                   List<List<DispatchTime>> stepDispatches) {
+        public GenerationTiming {
+            interTokenNs = interTokenNs.clone();
+            stepGpuNs = stepGpuNs.clone();
+            stepDispatches = stepDispatches.stream().map(List::copyOf).toList();
+        }
+        /** Without per-step GPU times (the record before Phase 3). */
+        public GenerationTiming(long timeToFirstTokenNs, long[] interTokenNs) {
+            this(timeToFirstTokenNs, interTokenNs, new long[0], List.of());
+        }
         @Override public long[] interTokenNs() { return interTokenNs.clone(); }
+        @Override public long[] stepGpuNs() { return stepGpuNs.clone(); }
     }
 
     private final Thread owner = Thread.currentThread();
@@ -253,6 +267,33 @@ public final class LlamaModel implements AutoCloseable {
      * its own encoder, so profiled steps run slower; the results are unchanged.
      */
     public synchronized void profileDispatches(boolean enabled) { requireOpen(); graph.profileDispatches(enabled); }
+
+    /**
+     * Phase 3 decode pipelining, on by default ({@code -Dexpresso.pipeline=false} turns it off at load): generate()
+     * submits each step before it reads the previous step's token, which the next step gathers on the device. Tokens,
+     * KV and every later logit are bit-identical either way. Set between requests.
+     */
+    public synchronized void pipelineGenerate(boolean enabled) { requireOpen(); graph.pipelineGenerate(enabled); }
+
+    /** Whether generate() pipelines its steps now. */
+    public synchronized boolean pipelinesGenerate() { requireOpen(); return graph.pipelining(); }
+
+    /** Test hook (Phase 3 pipelining): the device gather's FP16 embedding rows for {@code ids}, row t at 2 * 4096 * t. */
+    synchronized byte[] gatherEmbeddings(int[] ids) { requireOpen(); return graph.gatherEmbeddings(ids); }
+
+    /** Test hook (the sampler race, 2026-12-14): the device sampler's ring counters. */
+    synchronized org.dynamisengine.nn.gpu.primitives.Sampler.RingStats samplerRing() { requireOpen(); return graph.samplerRing(); }
+
+    /** Test hook: pipelined steps that waited for the step in flight to signal (-Dexpresso.test.retirementWindow=true). */
+    synchronized long retirementWindowWaits() { requireOpen(); return graph.retirementWindowWaits(); }
+
+    /** Test hook: the FP16 embedding row the unpipelined input path uploads for {@code id} (host dequantize, then RNE). */
+    synchronized byte[] hostEmbedding(int id) {
+        requireOpen();
+        var b = java.nio.ByteBuffer.allocate(2 * 4096).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (float value : file.embedding(id)) b.putShort(Float.floatToFloat16(value));
+        return b.array();
+    }
     /** Phase 2a instrument: projection input capture (package-private; null switches it off). */
     synchronized void captureProjections(MetalGraph.ProjectionCapture capture) { requireOpen(); graph.captureProjections(capture); }
     /** Number of immutable weight matrices qualified for FP16 reconstruction (passes of 17-512 rows); 0 under PACKED. */
@@ -351,7 +392,7 @@ public final class LlamaModel implements AutoCloseable {
             }
             if (!pack.isEmpty()) ingestGroup(pack);
         } catch (RuntimeException | Error failure) {
-            if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+            if (failure instanceof KvCapacityException) throw failure;   // the refused pass or step changed nothing; earlier passes or steps of this call stay in KV
             try {
                 if (isolatedFailure(failure)) {
                     for (var q : inputs) q.close();
@@ -396,7 +437,10 @@ public final class LlamaModel implements AutoCloseable {
 
         private LlamaModel model() { return LlamaModel.this; }
 
-        /** Evaluate remaining rows, commit this branch, and return its caller-owned full vocabulary. */
+        /**
+         * Evaluate remaining rows, commit this branch, and return its caller-owned full vocabulary. Committing replaces the
+         * session's sequence with this branch, which ends the session's admission ({@link Session#admit}).
+         */
         public float[] finish() {
             synchronized (LlamaModel.this) {
                 requireOpen();
@@ -415,7 +459,7 @@ public final class LlamaModel implements AutoCloseable {
                     state = QuestionState.COMPLETE;
                     return result;
                 } catch (RuntimeException | Error failure) {
-                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+                    if (failure instanceof KvCapacityException) throw failure;   // the refused pass or step changed nothing; earlier passes or steps of this call stay in KV
                     try {
                         if (isolatedFailure(failure)) close();
                         else LlamaModel.this.close();
@@ -526,6 +570,11 @@ public final class LlamaModel implements AutoCloseable {
          * Admission (Phase 2b): reserves the KV pages for {@code tokens} more positions of this session without running
          * anything, so the later appends up to that length can't run out of KV. Growth happens here if needed. Throws
          * {@link KvCapacityException}, with nothing changed, when the pages don't fit under the model's KV ceiling.
+         * <p>The reservation lasts until one of these calls ends it: {@link #truncate} releases the reserved pages after
+         * the retained prefix; a question's {@link PendingQuestion#finish()} releases them (the question's branch gets no
+         * reserved pages, and its own rows take free pages); {@link #close()} releases them. After such a call, admit again
+         * if the guarantee is still needed. Without it, a later pass that needs a page throws {@link KvCapacityException}
+         * when the pool is full; it never writes or reads a page that the session no longer holds.
          */
         public void admit(int tokens) {
             synchronized (LlamaModel.this) {
@@ -576,7 +625,10 @@ public final class LlamaModel implements AutoCloseable {
         /** Committed position; staged private rows become visible when their question finishes. */
         public int position() { synchronized (LlamaModel.this) { requireLive(); return sequence.tokens(); } }
 
-        /** Discard tokens after retainedTokens and keep the existing prefix in GPU memory. */
+        /**
+         * Discard tokens after retainedTokens and keep the existing prefix in GPU memory. Releases every KV page after the
+         * retained prefix, pages reserved by {@link #admit} included.
+         */
         public void truncate(int retainedTokens) {
             synchronized (LlamaModel.this) {
                 usable();
@@ -610,7 +662,7 @@ public final class LlamaModel implements AutoCloseable {
                 try {
                     return appendTo(sequence, ids, rows, form == AppendForm.DECODE ? MetalGraph.C24_ROWS : MetalGraph.BATCH);
                 } catch (RuntimeException | Error failure) {
-                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+                    if (failure instanceof KvCapacityException) throw failure;   // the refused pass or step changed nothing; earlier passes or steps of this call stay in KV
                     // A failed command can leave the GPU or reserved KV pages partially advanced.
                     try {
                         if (sessions.size() > 1 && isolatedFailure(failure)) close();
@@ -674,10 +726,17 @@ public final class LlamaModel implements AutoCloseable {
                 long start=System.nanoTime();
                 int[] tokens=new int[maxNewTokens];
                 long[] selected=new long[maxNewTokens];
+                long[] gpu=new long[maxNewTokens];
+                var dispatches=new ArrayList<List<DispatchTime>>();
                 int count=0;
                 try {
                     if (maxNewTokens == 0) { appendTo(sequence, ids, new int[0], MetalGraph.BATCH); return tokens; }
+                    if (graph.pipelining()) {
+                        count = generatePipelined(ids, settings, bias, stops, tokens, selected, gpu, dispatches);
+                        return Arrays.copyOf(tokens, count);
+                    }
                     int token=draw(ids, settings, bias);
+                    noteStep(gpu, dispatches, 0);
                     while (true) {
                         selected[count]=System.nanoTime();
                         tokens[count++]=token;
@@ -687,9 +746,10 @@ public final class LlamaModel implements AutoCloseable {
                             return Arrays.copyOf(tokens,count);
                         }
                         token=draw(new int[]{token}, settings, bias);
+                        noteStep(gpu, dispatches, count);
                     }
                 } catch (RuntimeException | Error failure) {
-                    if (failure instanceof KvCapacityException) throw failure;   // refused before any GPU work: nothing changed
+                    if (failure instanceof KvCapacityException) throw failure;   // the refused pass or step changed nothing; earlier passes or steps of this call stay in KV
                     // As append: a failed command can leave the GPU or reserved KV pages partially advanced.
                     try {
                         if (sessions.size() > 1 && isolatedFailure(failure)) close();
@@ -700,9 +760,85 @@ public final class LlamaModel implements AutoCloseable {
                 } finally {
                     long[] gaps=new long[Math.max(0,count-1)];
                     for (int i=1;i<count;i++) gaps[i-1]=selected[i]-selected[i-1];
-                    lastGeneration=new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps);
+                    lastGeneration=new GenerationTiming(count==0 ? -1 : selected[0]-start, gaps, Arrays.copyOf(gpu, count), dispatches);
                 }
             }
+        }
+
+        /** Steps the last pipelined generate() submitted before reading the previous token (test hook: the rules drain some). */
+        private int aheadSteps;
+        int stepsSubmittedAhead() { return aheadSteps; }
+
+        /**
+         * Phase 3 decode pipelining (design note 1R; the maintainer's review rules of 2026-12-12 20:20). While step n
+         * runs, step n + 1 is already submitted: its first dispatch gathers the token step n drew on the device. The host
+         * reads token n afterwards and decides:
+         * <ul>
+         *   <li>Rule 1, growth: a step that needs a pool growth isn't submitted ahead. The pipeline drains (step n
+         *       completes), then the step is submitted the unpipelined way, whose growth sees final KV. The same holds
+         *       for any step that takes a page (a new page every 64 tokens, or a shared page's copy): the host writes
+         *       its page-table entry, which can't overlap the step in flight (DynamisGPU refuses to map a buffer with
+         *       in-flight work). One unpipelined step per page.</li>
+         *   <li>Rule 2, limits: no step is submitted beyond maxNewTokens. The last token's KV append runs unpipelined, as
+         *       before. Capacity was checked for the whole request up front, so no step passes it either.</li>
+         *   <li>Rule 3, stops: when token n stops, step n + 1 is already in flight. It appended token n at its position
+         *       with the same layer dispatches as the unpipelined final append, so its KV write stands and its drawn
+         *       token and finiteness check are discarded. Length, pages and KV bytes equal the unpipelined run.</li>
+         * </ul>
+         * Returns the number of tokens written to {@code tokens}; {@code selected}, {@code gpu} and {@code dispatches}
+         * as in the unpipelined loop.
+         */
+        private int generatePipelined(int[] ids, org.dynamisengine.nn.gpu.primitives.Sampler.Settings settings, LogitBias bias,
+                                      int[] stops, int[] tokens, long[] selected, long[] gpu, List<List<DispatchTime>> dispatches) {
+            int last=(ids.length-1)/MetalGraph.BATCH*MetalGraph.BATCH;
+            if (last>0) appendTo(sequence, Arrays.copyOf(ids,last), new int[0], MetalGraph.BATCH);
+            var current = graph.submitDraw(sequence, ids, last, ids.length-last, settings, precision.reconstructs(), bias);
+            int count = 0;
+            aheadSteps = 0;
+            while (true) {
+                MetalGraph.Pending next = null;
+                try {
+                    // the step drawing token count + 1, submitted before token count is read (rules 1 and 2)
+                    if (count + 1 < tokens.length && !graph.pagePending(sequence)) {
+                        next = graph.submitDrawFromDevice(sequence, settings, bias);
+                        aheadSteps++;
+                    }
+                    var completing = current;
+                    current = null;   // completeDraw closes it, whether or not it throws
+                    int token = graph.completeDraw(completing);
+                    noteStep(gpu, dispatches, count);
+                    selected[count] = System.nanoTime();
+                    tokens[count++] = token;
+                    boolean stop = isEndOfGeneration(token) || Arrays.binarySearch(stops, token) >= 0;
+                    if (stop || count == tokens.length) {
+                        if (next != null) {   // rule 3: its KV write is the stop token's append
+                            var discarded = next;
+                            next = null;
+                            graph.discard(discarded);
+                        } else {
+                            appendTo(sequence, new int[]{token}, new int[0], MetalGraph.BATCH);   // into KV, no head
+                        }
+                        return count;
+                    }
+                    // rule 1: no step went ahead because it takes a page (maybe a growth); step count is complete, so take it now
+                    current = next != null ? next : graph.submitDraw(sequence, new int[]{token}, 0, 1, settings, precision.reconstructs(), bias);
+                    next = null;
+                } catch (RuntimeException | Error failure) {
+                    // a step still in flight completes before the failure propagates (and the session is closed)
+                    for (var pending : new MetalGraph.Pending[] {current, next}) {
+                        if (pending == null) continue;
+                        try { graph.discard(pending); } catch (RuntimeException | Error ignored) { failure.addSuppressed(ignored); }
+                    }
+                    throw failure;
+                }
+            }
+        }
+
+        /** Records the GPU time (and, while profiling, the dispatch times) of the step that drew token i. */
+        private void noteStep(long[] gpu, List<List<DispatchTime>> dispatches, int i) {
+            var step = graph.lastStep();
+            gpu[i] = step.gpuNs();
+            if (!step.dispatches().isEmpty()) dispatches.add(step.dispatches());
         }
 
         /** Appends ids (prefill form) and draws the next token on the device from the last one's logits. */

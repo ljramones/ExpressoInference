@@ -46,8 +46,45 @@ final class MetalGraph implements AutoCloseable {
      * 512-row passes only). Passes of at most 16 rows stay on SKINNY (C2.1), and the packed precision keeps TILED.
      */
     static final int RECONSTRUCT_ABOVE_ROWS = 16;
-    /** Error-report slots per layer of a single-row step: two RoPE dispatches and the KV write. */
+    /**
+     * Error-report slots per layer of a single-row step: two RoPE dispatches and the KV write (folded: one per folded
+     * projection, at most three; the fallback: one).
+     */
     private static final int ERROR_SLOTS_PER_LAYER = 3;
+    /**
+     * Phase 3 (the maintainer, 2026-12-14): RoPE and the KV write of single-row, single-sequence steps.
+     * {@code -Dexpresso.foldRopeKv=false} (the default): the separate {@code rope}, {@code rope} and {@code kv.write}
+     * dispatches. {@code true}: folded into the q|k|v projections' epilogues (DynamisMLKernels'
+     * {@link QuantizedGemm#encodeRopeKv}: the stacked q|k|v with {@value #FUSED_QKV_PROPERTY}=true, else q, k and v each),
+     * where every projection of the layer folds: the library's preconditions (native Metal with 32-wide SIMD groups, its
+     * shapes and alignment; {@code -Ddynamismlkernels.fold=false} turns it off) decide, and where any fails the layer runs
+     * the separate GEMV, rope and kv.write sequence (the routing rule, 2026-12-14). Layers on the single-row q|k|v kernel
+     * or the norm prologue keep the separate dispatches too. {@code fallback}: one {@link RopeKv} dispatch after the projections instead of the three. Bit for
+     * bit the separate dispatches either way (FoldRopeKvHardwareTest).
+     */
+    static final String FOLD_ROPE_KV_PROPERTY = "expresso.foldRopeKv";
+    private enum Fold { OFF, FOLD, FALLBACK }
+    private final Fold foldMode = foldMode();
+    private static final RopeKv.Rows QKV_ROWS = new RopeKv.Rows(D, KD, KD), Q_ROWS = new RopeKv.Rows(D, 0, 0),
+            K_ROWS = new RopeKv.Rows(0, KD, 0), V_ROWS = new RopeKv.Rows(0, 0, KD);
+    private RopeKv ropeKv;
+    /** Layers of the last single-row step whose RoPE and KV write were folded, and that ran the fallback kernel. */
+    private int foldedLayers, fallbackLayers;
+
+    private static Fold foldMode() {
+        String mode = System.getProperty(FOLD_ROPE_KV_PROPERTY, "false").trim().toLowerCase(java.util.Locale.ROOT);
+        return switch (mode) {
+            case "false" -> Fold.OFF;
+            case "true" -> Fold.FOLD;
+            case "fallback" -> Fold.FALLBACK;
+            default -> throw new IllegalArgumentException(FOLD_ROPE_KV_PROPERTY + " must be false, true or fallback: " + mode);
+        };
+    }
+
+    /** Layers of the last single-row step with RoPE and the KV write folded into the projections. */
+    int foldedLayers() { return foldedLayers; }
+    /** Layers of the last single-row step on the fallback RoPE + KV kernel. */
+    int fallbackLayers() { return fallbackLayers; }
     private final GpuDevice device;
     private final Gguf file;
     private final Norms norms;
@@ -80,7 +117,7 @@ final class MetalGraph implements AutoCloseable {
     private final Layer[] layers = new Layer[32];
     private final Weight head;
     private final float epsilon;
-    private final GpuBuffer freq, finalNorm, logits, token, x0, x1, norm, q, k, v, qr, kr, heads, attnOutput, tokenOutput, mid, up, gate, positions;
+    private final GpuBuffer freq, finalNorm, logits, token, x0, x1, norm, q, k, v, qr, kr, qkv, heads, attnOutput, tokenOutput, mid, up, gate, positions;
     private long repackNs, uploadNs, rangeNs;
     private final boolean allowReconstruction;
     /** Fast exact mode (contract v2 C2.8): built inside KitOptions' reproducible scope; C2.4 required, no C2.5. */
@@ -93,6 +130,30 @@ final class MetalGraph implements AutoCloseable {
     private GemmF16 dense;
     private boolean profileDispatches;
     private LlamaModel.StepTiming lastStep;
+    /**
+     * Phase 3 decode pipelining (design note 1R, the maintainer's review 2026-12-12 20:20): generate() submits step n + 1
+     * before it reads step n's token, and step n + 1's first dispatch gathers the embedding of the token step n drew on
+     * the device. The gather dequantizes the packed token_embd exactly as {@code Gguf.embedding} and rounds to FP16 as the
+     * host does (checked byte for byte for every token id). On unless {@code -Dexpresso.pipeline=false}.
+     */
+    private boolean pipelineGenerate = !"false".equals(System.getProperty("expresso.pipeline"));
+    /**
+     * Test hook for the sampler race (phase3/sampler-race-2026-12-14.md), {@code -Dexpresso.test.retirementWindow=true},
+     * read when the graph is created. On: every step's command buffer also signals {@link #stepFence} at its end, and a
+     * device-token step (a pipelined step, encoded while the previous one runs) spins on that fence before encoding its
+     * draw, reading only the fence's value (no runtime poll, so nothing is retired meanwhile), until the step in flight
+     * has signalled. The draw's sampler slot is then chosen inside the window where the step in flight is past its fences
+     * but not yet retired. Off (the default): no fence, no signal, no wait, every command buffer as without the hook. On,
+     * each command buffer gets one more end-of-buffer signal (no dispatch, no change of order), and tokens and KV are
+     * unchanged (C2.7 keys a draw on its logits, settings and position only).
+     */
+    private final boolean retirementWindow = Boolean.getBoolean("expresso.test.retirementWindow");
+    private GpuFence stepFence;   // the hook's end-of-step fence; null when off
+    private long stepSignal;      // the value the last submitted step signalled
+    private long windowWaits;     // device-token steps that waited for the step in flight to signal
+    private Embedding embedding;
+    private Embedding.Table embedTable;
+    private GpuBuffer embedBuffer;
     private int highWaterPages;
     private final int maxPages;
     private final List<LlamaModel.KvGrowth> growths = new ArrayList<>();
@@ -172,7 +233,7 @@ final class MetalGraph implements AutoCloseable {
         if (capture == null || m != 1 || !capture.wants(w.name())) return;
         try (var row = in.slice(0, 2L * w.shape().cols())) { captured.add(new Captured(w.name(), e.download(row))); }
     }
-    private record Layer(GpuBuffer n1, GpuBuffer n2, Weight q, Weight k, Weight v, Weight o, Weight up, Weight gate, Weight down) {}
+    private record Layer(GpuBuffer n1, GpuBuffer n2, Weight q, Weight k, Weight v, Weight o, Weight up, Weight gate, Weight down, Weight qkv) {}
     long repackNs() { return repackNs; }
     long uploadNs() { return uploadNs; }
     long rangeNs() { return rangeNs; }
@@ -231,6 +292,8 @@ final class MetalGraph implements AutoCloseable {
         // fast exact: prefill-form passes run AttentionF16's portable flash (created in the reproducible scope), not C2.5
         prefillAttention = fastExact ? null : prefillAttention(device);
         sampler = Sampler.create(device);
+        if (foldMode == Fold.FALLBACK) ropeKv = RopeKv.create(device);
+        if (retirementWindow) stepFence = device.fence();
         if (initialTokens < 1 || initialTokens > capacity) throw new IllegalArgumentException("initial tokens outside 1.." + capacity);
         maxPages = ceilingBytes == Long.MAX_VALUE ? Math.ceilDiv(capacity, PAGE) : Math.toIntExact(ceilingBytes / PAGE_BYTES);
         if (maxPages < Math.ceilDiv(initialTokens, PAGE)) throw new IllegalArgumentException("the KV ceiling is below the initial pools");
@@ -255,7 +318,9 @@ final class MetalGraph implements AutoCloseable {
             layers[i]=new Layer(vector(b+"attn_norm.weight"), vector(b+"ffn_norm.weight"),
                     weight(b+"attn_q.weight",D,D), weight(b+"attn_k.weight",KD,D), weight(b+"attn_v.weight",KD,D),
                     weight(b+"attn_output.weight",D,D), weight(b+"ffn_up.weight",F,D), weight(b+"ffn_gate.weight",F,D),
-                    weight(b+"ffn_down.weight",D,F));
+                    weight(b+"ffn_down.weight",D,F), fusedQkv(b));
+            boolean sameType = file.sameType(b+"attn_q.weight", b+"attn_k.weight", b+"attn_v.weight");
+            singleRowQkv[i] = qkvSingle && ("true".equals(qkvSingleMode) || ("q4v".equals(qkvSingleMode) ? sameType : !sameType));
         }
         finalNorm=vector("output_norm.weight");
         head=weight("output.weight",VOCAB,D);
@@ -264,10 +329,76 @@ final class MetalGraph implements AutoCloseable {
         token=buffer(16);
         positions=buffer(4L*BATCH);
         x0=activation(D); x1=activation(D); norm=activation(D);
-        q=activation(D); k=activation(KD); v=activation(KD); qr=activation(D); kr=activation(KD);
+        q=activation(D); k=activation(KD); v=activation(KD); qr=activation(D); kr=activation(KD); qkv=buffer(2L*(D+2*KD));
         heads=activation(D); attnOutput=activation(D); tokenOutput=activation(D); mid=activation(D);
         up=activation(F); gate=activation(F);
         if (decodeAttention != null) decodePartials = buffer(decodeAttention.partialsBytes(H, C24_ROWS, HD));
+        if (pipelineGenerate) embeddingTable();
+        if (!"false".equals(System.getProperty(EAGER_PIPELINES_PROPERTY))) prepareDecodePipelines();
+    }
+
+    /**
+     * Phase 3, eager pipelines: {@code -Dexpresso.eagerPipelines=false} leaves the decode pipelines to their first use, as
+     * before (an arm can compare the two within one jar); on by default. Read when the graph is created.
+     */
+    static final String EAGER_PIPELINES_PROPERTY = "expresso.eagerPipelines";
+
+    /**
+     * Phase 3, eager pipelines: creates at load every pipeline a single-row decode step dispatches, so no decode step
+     * compiles one (DynamisMLKernels creates its GEMV and C2.4 pipelines on first use, so a fresh process's first decode
+     * step, and the first step of each new C2.4 NSG class, paid for them). It walks {@link #layer} and the vocab head for one
+     * row with the step's own buffers, so each kernel picks the route the step takes; nothing is recorded or submitted, and
+     * no dispatch, buffer or result changes. The norms, RoPE, the KV write, the fallback RopeKv, the sampler and the
+     * embedding gather compile when they are created, above.
+     */
+    private void prepareDecodePipelines() {
+        // the fold's route doesn't depend on the sequence or the position: an empty sequence (no pages) stands in for the step's
+        try (var probe = foldMode == Fold.FOLD ? cache.newSequence() : null) {
+            for (int i = 0; i < layers.length; i++) {
+                Layer b = layers[i];
+                GpuBuffer in = i % 2 == 0 ? x0 : x1, out = i % 2 == 0 ? x1 : x0;
+                var target = probe == null ? null : new RopeKv.Target(positions, ropeTable, freq, Rope.Layout.INTERLEAVED, qr, cache, i, probe, 0);
+                // the q|k|v routes in layer()'s order
+                if (qkvNorm && capture == null && quant.supportsPackedQkv()) {
+                    quant.preparePackedQkvNorm(b.q.shape, b.k.shape, b.v.shape);
+                } else if (singleRowQkv[i] && quant.supportsPackedQkv()) {
+                    quant.preparePackedQkv(b.q.shape, b.k.shape, b.v.shape);
+                } else if (target != null && !singleRowQkv[i] && folds(b, target)) {
+                    if (b.qkv != null) {
+                        quant.prepareRopeKv(norm, b.qkv.shape, b.qkv.data, QKV_ROWS, target);
+                    } else {
+                        quant.prepareRopeKv(norm, b.q.shape, b.q.data, Q_ROWS, target);
+                        quant.prepareRopeKv(norm, b.k.shape, b.k.data, K_ROWS, target);
+                        quant.prepareRopeKv(norm, b.v.shape, b.v.data, V_ROWS, target);
+                    }
+                } else if (b.qkv != null) {
+                    prepareProjection(norm, b.qkv, qkv, Epilogue.NONE, null);
+                } else {
+                    prepareProjection(norm, b.q, q, Epilogue.NONE, null);
+                    prepareProjection(norm, b.k, k, Epilogue.NONE, null);
+                    prepareProjection(norm, b.v, v, Epilogue.NONE, null);
+                }
+                prepareProjection(tokenOutput, b.o, mid, Epilogue.NONE.withResidual(), in);
+                // tryFusedUpGate's route; where it refuses (UNSUPPORTED), the separate up and gate
+                if (!fusedUpGateAvailable || quant.algorithm(FFN_DECODE, b.up.shape) != QuantizedGemm.Algorithm.SKINNY
+                        || !quant.prepareFusedQ4kUpGate()) {
+                    prepareProjection(norm, b.up, up, Epilogue.NONE, null);
+                    prepareProjection(norm, b.gate, gate, Epilogue.NONE.withActivation(Epilogue.Activation.SILU).withGate(), null);
+                }
+                prepareProjection(gate, b.down, out, Epilogue.NONE.withResidual(), mid);
+            }
+        }
+        // C2.4: every NSG class a one-row pass can take, so no key count compiles one mid-generation
+        if (decodeAttention != null) decodeAttention.prepare(HD, 1);
+        prepareProjection(norm, head, logits, Epilogue.NONE, null);   // the head over a draw's one row
+    }
+
+    /** Creates the pipeline {@link #project} dispatches for one row of {@code w}. */
+    private void prepareProjection(GpuBuffer in, Weight w, GpuBuffer out, Epilogue ep, GpuBuffer residual) {
+        var shape = GemmF16.Shape.ofTransposedB(1, w.shape.rows(), w.shape.cols(), 1, 0);
+        var gemm = w == head ? headGemm : quant;
+        if (w != head && quant.algorithm(shape, w.shape()) != QuantizedGemm.Algorithm.SKINNY) gemm = skinny;
+        gemm.prepare(in, w.shape, w.data, out, shape, ep, residual);
     }
 
     /** C2.4 decode attention unless {@value #ATTENTION_PROPERTY} is f16 (null), or the device lacks it by default. */
@@ -331,6 +462,55 @@ final class MetalGraph implements AutoCloseable {
         bytes.asFloatBuffer().put(data);
         return upload(bytes.array());
     }
+    private static boolean fusedQkvEnabled() {
+        String v = System.getProperty(FUSED_QKV_PROPERTY, "true").trim().toLowerCase(java.util.Locale.ROOT);
+        return switch (v) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException(FUSED_QKV_PROPERTY + " must be true or false: " + v);
+        };
+    }
+
+    /**
+     * Phase 3 (on by default since 2026-12-14; {@value #FUSED_QKV_PROPERTY}=false turns it off): q, k
+     * and v stacked into one 6,144-row weight, read by one
+     * SKINNY dispatch per single-row decode step. Each row keeps its C2.1 order (it depends on k, not on n or on the
+     * other rows), so the bits can't change; the test compares them with the unfused path. Layers whose q, k and v differ
+     * in format (a Q6_K v) stay unfused. The Phase 3 ladders kept it.
+     */
+    private Weight fusedQkv(String b) {
+        if (!fusedQkvEnabled) return null;
+        String q = b + "attn_q.weight", k = b + "attn_k.weight", v = b + "attn_v.weight";
+        if (!file.sameType(q, k, v)) return null;
+        var packed = file.stacked(q, k, v);
+        if (packed.matrix().rows() != D + 2 * KD || packed.matrix().cols() != D) throw new IllegalStateException("stacked q|k|v shape");
+        fusedLayers++;
+        return new Weight(b + "attn_qkv", packed.matrix(), upload(packed.bytes()), false);
+    }
+
+    /**
+     * Phase 3: the single-row q|k|v kernel. {@value #QKV_SINGLE_PROPERTY}=true: every layer, both v formats;
+     * {@code =q4v}: only the layers whose q, k and v share a format (the prototype's 16), so a ladder can split the
+     * kernel's speed (prototype to q4v) from its coverage (q4v to true), as the maintainer asked on 2026-12-13.
+     * {@code =q6v}: only the 16 layers with a Q6_K v; with {@value #FUSED_QKV_PROPERTY}=true the other 16 run the fused
+     * prototype, the combination ladder B implied (the maintainer, 2026-12-13 19:50).
+     */
+    static final String QKV_SINGLE_PROPERTY = "expresso.qkvSingle";
+    private final String qkvSingleMode = System.getProperty(QKV_SINGLE_PROPERTY, "false");
+    private final boolean qkvSingle = "true".equals(qkvSingleMode) || "q4v".equals(qkvSingleMode) || "q6v".equals(qkvSingleMode);
+    /** Per layer: whether its single-row decode step uses the single-row q|k|v kernel. */
+    private final boolean[] singleRowQkv = new boolean[32];
+    /** Layers on the single-row q|k|v kernel (0 unless {@value #QKV_SINGLE_PROPERTY} is set). */
+    int singleRowQkvLayers() { int n = 0; for (boolean on : singleRowQkv) if (on) n++; return n; }
+    /** Phase 3: the attention norm folded into the single-row q|k|v kernel ({@value #QKV_NORM_PROPERTY}=true). */
+    static final String QKV_NORM_PROPERTY = "expresso.qkvNorm";
+    private final boolean qkvNorm = Boolean.getBoolean(QKV_NORM_PROPERTY);
+    static final String FUSED_QKV_PROPERTY = "expresso.fusedQkv";
+    private final boolean fusedQkvEnabled = fusedQkvEnabled();
+    private int fusedLayers;
+    /** Layers whose q|k|v run as one dispatch (16 by default; 0 with {@value #FUSED_QKV_PROPERTY}=false). */
+    int fusedQkvLayers() { return fusedLayers; }
+
     private Weight weight(String name,int rows,int cols) {
         var desc=file.tensor(name);
         if (desc.rows()!=rows || desc.cols()!=cols) throw new IllegalArgumentException(name+" shape");
@@ -365,27 +545,106 @@ final class MetalGraph implements AutoCloseable {
     }
     private record Rows(PagedKvCache.Sequence sequence, int start, int offset, int count) {}
 
+    /**
+     * Attention for every segment of the pass: rotated q and k from qr and kr, values from {@code values}; {@code written}:
+     * the step's keys and values are already in the cache (the fold or the fallback), so no KV write.
+     */
+    private void attention(GpuCommandEncoder e, List<Rows> segments, int i, GpuBuffer values, GpuCommandEncoder.ErrorBatch errors, boolean written) {
+        for (Rows segment : segments) {
+            if (segments.size() == 1) {
+                attend(e, i, segment, kr, values, qr, tokenOutput, errors, written);
+            } else {
+                try (var keyRows = kr.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
+                     var valueRows = values.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
+                     var queryRows = qr.slice(2L * D * segment.offset(), 2L * D * segment.count());
+                     var outputRows = tokenOutput.slice(2L * D * segment.offset(), 2L * D * segment.count())) {
+                    attend(e, i, segment, keyRows, valueRows, queryRows, outputRows, errors, false);
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether every projection of layer {@code b}'s single-row q|k|v folds RoPE and the KV write ({@value #FOLD_ROPE_KV_PROPERTY}
+     * =true): the stacked q|k|v where the layer has it, else q, k and v.
+     */
+    private boolean folds(Layer b, RopeKv.Target target) {
+        if (b.qkv != null) return quant.supportsRopeKv(norm, b.qkv.shape, b.qkv.data, QKV_ROWS, target);
+        return quant.supportsRopeKv(norm, b.q.shape, b.q.data, Q_ROWS, target) && quant.supportsRopeKv(norm, b.k.shape, b.k.data, K_ROWS, target)
+                && quant.supportsRopeKv(norm, b.v.shape, b.v.data, V_ROWS, target);
+    }
+
     private void layer(GpuCommandEncoder e, List<Rows> segments, int i, int m, GpuBuffer in, GpuBuffer out,
             GpuCommandEncoder.ErrorBatch errors, boolean reconstruct) {
         Layer b=layers[i];
-        norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
-        project(e,norm,b.q,q,m,Epilogue.NONE,null,null,reconstruct);
-        project(e,norm,b.k,k,m,Epilogue.NONE,null,null,reconstruct);
-        project(e,norm,b.v,v,m,Epilogue.NONE,null,null,reconstruct);
-        // GGUF Q and K rows are already permuted to the GGML adjacent-pair convention.
-        rope.encode(e,q,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),errors);
-        rope.encode(e,k,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),errors);
-        for (Rows segment : segments) {
-            if (segments.size() == 1) {
-                attend(e, i, segment, kr, v, qr, tokenOutput, errors);
+        boolean prologue = m == 1 && qkvNorm && capture == null && quant.supportsPackedQkv();
+        if (!prologue) norms.encode(e,Norms.Kind.RMS,in,null,null,b.n1,null,norm,Norms.Shape.of(m,D,epsilon));
+        GpuBuffer qIn = q, kIn = k, vIn = v;
+        GpuBuffer qSlice = null, kSlice = null, vSlice = null;
+        // Phase 3: where a single-row, single-sequence step's q go rotated (qr) and its k and v (layer i's pools at the
+        // sequence's position), for the fold and the fallback
+        RopeKv.Target target = m == 1 && segments.size() == 1 && foldMode != Fold.OFF
+                ? new RopeKv.Target(positions, ropeTable, freq, Rope.Layout.INTERLEAVED, qr, cache, i, segments.getFirst().sequence(),
+                        segments.getFirst().start())
+                : null;
+        boolean written = false;   // q rotated into qr and k, v in the cache
+        if (prologue) {
+            // Phase 3 (design note 3a): the attention norm folded into the single-row q|k|v dispatch; every group
+            // recomputes norm_f16_h's result bit for bit, so q, k and v are unchanged
+            quant.encodePackedQkvNorm(e, in, b.n1, epsilon, b.q.shape, b.q.data, b.k.shape, b.k.data, b.v.shape, b.v.data, qkv);
+            qIn = qSlice = qkv.slice(0, 2L * D);
+            kIn = kSlice = qkv.slice(2L * D, 2L * KD);
+            vIn = vSlice = qkv.slice(2L * (D + KD), 2L * KD);
+        } else if (m == 1 && singleRowQkv[i] && quant.supportsPackedQkv()) {
+            // Phase 3 (the maintainer, 2026-12-13): DynamisMLKernels' single-row q|k|v dispatch, every layer (v in Q4_K or
+            // Q6_K); each row keeps its SKINNY order (C2.1), so the bits equal the three separate projections
+            captureInput(e, b.q, norm, 1);
+            captureInput(e, b.k, norm, 1);
+            captureInput(e, b.v, norm, 1);
+            quant.encodePackedQkv(e, norm, b.q.shape, b.q.data, b.k.shape, b.k.data, b.v.shape, b.v.data, qkv);
+            qIn = qSlice = qkv.slice(0, 2L * D);
+            kIn = kSlice = qkv.slice(2L * D, 2L * KD);
+            vIn = vSlice = qkv.slice(2L * (D + KD), 2L * KD);
+        } else if (target != null && foldMode == Fold.FOLD && !singleRowQkv[i] && folds(b, target)) {
+            // Phase 3 (the maintainer, 2026-12-14): RoPE and the KV write folded into the projections, bit for bit the
+            // separate rope, rope and kv.write
+            if (b.qkv != null) {
+                captureInput(e, b.qkv, norm, 1);
+                quant.encodeRopeKv(e, norm, b.qkv.shape, b.qkv.data, QKV_ROWS, target, errors);
             } else {
-                try (var keyRows = kr.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
-                     var valueRows = v.slice(2L * KD * segment.offset(), 2L * KD * segment.count());
-                     var queryRows = qr.slice(2L * D * segment.offset(), 2L * D * segment.count());
-                     var outputRows = tokenOutput.slice(2L * D * segment.offset(), 2L * D * segment.count())) {
-                    attend(e, i, segment, keyRows, valueRows, queryRows, outputRows, errors);
-                }
+                captureInput(e, b.q, norm, 1);
+                captureInput(e, b.k, norm, 1);
+                captureInput(e, b.v, norm, 1);
+                quant.encodeRopeKv(e, norm, b.q.shape, b.q.data, Q_ROWS, target, errors);
+                quant.encodeRopeKv(e, norm, b.k.shape, b.k.data, K_ROWS, target, errors);
+                quant.encodeRopeKv(e, norm, b.v.shape, b.v.data, V_ROWS, target, errors);
             }
+            written = true;
+            foldedLayers++;
+        } else if (m == 1 && b.qkv != null) {   // Phase 3 prototype: one dispatch for q|k|v, then views of its 6,144 outputs
+            project(e,norm,b.qkv,qkv,1,Epilogue.NONE,null,null,reconstruct);
+            qIn = qSlice = qkv.slice(0, 2L * D);
+            kIn = kSlice = qkv.slice(2L * D, 2L * KD);
+            vIn = vSlice = qkv.slice(2L * (D + KD), 2L * KD);
+        } else {
+            project(e,norm,b.q,q,m,Epilogue.NONE,null,null,reconstruct);
+            project(e,norm,b.k,k,m,Epilogue.NONE,null,null,reconstruct);
+            project(e,norm,b.v,v,m,Epilogue.NONE,null,null,reconstruct);
+        }
+        try {
+        if (!written && target != null && foldMode == Fold.FALLBACK) {
+            // Phase 3 fallback: one dispatch for rope, rope and kv.write, bit for bit
+            ropeKv.encode(e, qIn, kIn, vIn, 1, H, target, errors);
+            written = true;
+            fallbackLayers++;
+        } else if (!written) {
+            // GGUF Q and K rows are already permuted to the GGML adjacent-pair convention.
+            rope.encode(e,qIn,positions,ropeTable,freq,qr,Rope.Shape.of(m,H,HD,Rope.Layout.INTERLEAVED),errors);
+            rope.encode(e,kIn,positions,ropeTable,freq,kr,Rope.Shape.of(m,KV,HD,Rope.Layout.INTERLEAVED),errors);
+        }
+        attention(e, segments, i, vIn, errors, written);
+        } finally {
+            if (qSlice != null) { qSlice.close(); kSlice.close(); vSlice.close(); }
         }
         project(e,tokenOutput,b.o,mid,m,Epilogue.NONE.withResidual(),null,in,reconstruct);
         norms.encode(e,Norms.Kind.RMS,mid,null,null,b.n2,null,norm,Norms.Shape.of(m,D,epsilon));
@@ -398,12 +657,15 @@ final class MetalGraph implements AutoCloseable {
     }
 
     private void attend(GpuCommandEncoder e, int i, Rows segment, GpuBuffer keyRows, GpuBuffer valueRows,
-            GpuBuffer queryRows, GpuBuffer outputRows, GpuCommandEncoder.ErrorBatch errors) {
+            GpuBuffer queryRows, GpuBuffer outputRows, GpuCommandEncoder.ErrorBatch errors, boolean written) {
         int m = segment.count(), start = segment.start();
         var seq = segment.sequence();
-        // Non-finite keys or values fail the step (KERNEL_ERROR): C2.4's row invariance assumes finite K/V.
-        if (errors != null) cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD,errors);
-        else cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD);
+        // Non-finite keys or values fail the step (KERNEL_ERROR): C2.4's row invariance assumes finite K/V. (Folded or
+        // fallback: the same check ran where the keys and values were stored.)
+        if (!written) {
+            if (errors != null) cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD,errors);
+            else cache.write(e,i,seq,start,keyRows,valueRows,m,HD,KD);
+        }
         float scale=(float)(1/Math.sqrt(HD));
         if (decodeAttention != null && m <= C24_ROWS) {
             if (m == 1) {
@@ -544,7 +806,131 @@ final class MetalGraph implements AutoCloseable {
     }
 
     private Outcome run(List<Input> inputs, int[] outputs, boolean reconstruct, Sampler.Settings draw, LogitBias bias) {
+        try (var pending = submit(inputs, false, outputs, reconstruct, draw, bias)) { return complete(pending, true); }
+    }
+
+    /** Whether generate() pipelines its steps (Phase 3): on by default, off while capturing projections. */
+    boolean pipelining() { return pipelineGenerate && capture == null; }
+
+    /** Turns decode pipelining on or off between requests; turning it on uploads the packed embedding table once. */
+    void pipelineGenerate(boolean on) {
+        pipelineGenerate = on;
+        if (on) embeddingTable();
+    }
+
+    private void embeddingTable() {
+        if (embedBuffer != null) return;
+        var packed = file.matrix("token_embd.weight");
+        if (packed.matrix().rows() != VOCAB || packed.matrix().cols() != D) throw new IllegalArgumentException("token_embd shape");
+        embedTable = Embedding.Table.quantized(packed.matrix());
+        embedBuffer = upload(packed.bytes());
+        embedding = Embedding.create(device, Precision.FP16);
+    }
+
+    /** One submitted step awaiting {@link #complete}: its encoder, submission and readbacks stay open until then. */
+    final class Pending implements AutoCloseable {
+        private final GpuCommandEncoder encoder;
+        private final GpuSubmission submission;
+        private final GpuReadback[] reads;
+        private final GpuReadback drawn, finiteRead;
+        private final LogitBias bias;
+        private final boolean uploadBias, profiled;
+        private final int count, outputs;
+        private final long started;
+
+        private Pending(GpuCommandEncoder encoder, GpuSubmission submission, GpuReadback[] reads, GpuReadback drawn, GpuReadback finiteRead,
+                        LogitBias bias, boolean uploadBias, boolean profiled, int count, int outputs, long started) {
+            this.encoder = encoder; this.submission = submission; this.reads = reads; this.drawn = drawn; this.finiteRead = finiteRead;
+            this.bias = bias; this.uploadBias = uploadBias; this.profiled = profiled; this.count = count; this.outputs = outputs;
+            this.started = started;
+        }
+
+        @Override public void close() {
+            try { submission.close(); } finally { encoder.close(); }
+        }
+    }
+
+    /** Pipelined generate(): submits a draw over the given rows (host ids); complete it with {@link #completeDraw}. */
+    Pending submitDraw(PagedKvCache.Sequence seq, int[] ids, int offset, int count, Sampler.Settings settings, boolean reconstruct, LogitBias bias) {
+        return submit(List.of(new Input(seq, ids, offset, count)), false, new int[] {count - 1}, reconstruct, settings, bias);
+    }
+
+    /**
+     * Pipelined generate(): submits a one-row draw whose input is the token the previously submitted step drew, gathered
+     * on the device; the host need not know it yet. The caller ensures no growth is pending ({@link #growthPending}).
+     */
+    Pending submitDrawFromDevice(PagedKvCache.Sequence seq, Sampler.Settings settings, LogitBias bias) {
+        return submit(List.of(new Input(seq, null, 0, 1)), true, new int[] {0}, false, settings, bias);
+    }
+
+    /** Awaits a submitted draw and returns its token (and sets {@link #lastStep}). */
+    int completeDraw(Pending pending) {
+        try (pending) { return complete(pending, true).token(); }
+    }
+
+    /**
+     * Awaits a draw submitted past a stop and discards its token and its finiteness check: only its KV write stands,
+     * which equals the unpipelined final append of the stop token (the same layer dispatches on the same input).
+     */
+    void discard(Pending pending) {
+        try (pending) { complete(pending, false); }
+    }
+
+    /**
+     * The retirement-window hook's wait ({@link #retirementWindow}): spins until the last submitted step has signalled
+     * its end-of-step fence. It reads the fence's value only, never polls the runtime, so the step in flight isn't
+     * retired meanwhile. Fails closed if the step doesn't signal within {@link #TIMEOUT}.
+     */
+    private void awaitStepInFlight() {
+        long target = stepSignal;
+        if (target == 0) return;   // nothing submitted yet
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        while (stepFence.value() < target) {
+            if (System.nanoTime() - deadline > 0) throw new IllegalStateException("the step in flight did not signal within " + TIMEOUT);
+            Thread.onSpinWait();
+        }
+        windowWaits++;
+    }
+
+    /** Test hook: the sampler's ring counters (the sampler race, 2026-12-14). */
+    Sampler.RingStats samplerRing() { return sampler.ringStats(); }
+
+    /** Test hook: device-token steps that waited for the step in flight to signal (0 unless the retirement-window hook is on). */
+    long retirementWindowWaits() { return windowWaits; }
+
+    /** Whether {@code rows} more positions of {@code seq} need a pool growth (1R rule 1: drain the pipeline first). */
+    boolean growthPending(PagedKvCache.Sequence seq, int rows) {
+        return cache.pagesNeeded(seq, rows) > cache.stats().free();
+    }
+
+    /**
+     * Whether one more position of {@code seq} takes a page: a new page (one in 64 tokens), a shared page's copy, or a
+     * growth ({@link #growthPending} implies it). The host writes that page's table entry, and DynamisGPU won't map a
+     * buffer that a step in flight is bound to, so the pipeline drains first (rule 1, widened 2026-12-13).
+     */
+    boolean pagePending(PagedKvCache.Sequence seq) {
+        return cache.pagesNeeded(seq, 1) > 0;
+    }
+
+    /** Test hook: the gather's FP16 rows for {@code ids}, as bytes (row t at 2 * D * t). */
+    byte[] gatherEmbeddings(int[] ids) {
+        embeddingTable();
+        var bytes = ByteBuffer.allocate(4 * ids.length).order(ByteOrder.LITTLE_ENDIAN);
+        for (int id : ids) bytes.putInt(id);
+        try (var tokens = device.allocate(new BufferDescriptor(4L * ids.length, EnumSet.of(BufferUsage.STORAGE, BufferUsage.TRANSFER_DESTINATION), Placement.PRIVATE));
+             var rows = device.allocate(new BufferDescriptor(2L * D * ids.length, EnumSet.of(BufferUsage.STORAGE, BufferUsage.TRANSFER_SOURCE), Placement.PRIVATE));
+             var e = device.encoder()) {
+            e.upload(tokens, bytes.array());
+            embedding.encode(e, tokens, ids.length, embedTable, embedBuffer, rows, D);
+            var read = e.download(rows);
+            try (var s = device.queue().submit(e)) { await(s); return read.bytes(); }
+        }
+    }
+
+    private Pending submit(List<Input> inputs, boolean deviceToken, int[] outputs, boolean reconstruct, Sampler.Settings draw, LogitBias bias) {
         if (bias != null && draw == null) throw new IllegalArgumentException("A logit bias applies to a device draw");
+        if (deviceToken && (inputs.size() != 1 || inputs.getFirst().count() != 1 || embedBuffer == null))
+            throw new IllegalStateException("a device-token step is one row, with the embedding table uploaded");
         long started = System.nanoTime();
         int count = 0;
         var segments = new ArrayList<Rows>(inputs.size());
@@ -555,29 +941,41 @@ final class MetalGraph implements AutoCloseable {
         }
         if (count == 0 || count > BATCH) throw new IllegalArgumentException("Invalid packed row count");
         growFor(segments);
-        var input = ByteBuffer.allocate(2 * D * count).order(ByteOrder.LITTLE_ENDIAN);
+        var input = deviceToken ? null : ByteBuffer.allocate(2 * D * count).order(ByteOrder.LITTLE_ENDIAN);
         var pos = ByteBuffer.allocate(4 * count).order(ByteOrder.LITTLE_ENDIAN);
         for (var segment : inputs) {
             for (int i = 0; i < segment.count(); i++) {
-                for (float value : file.embedding(segment.ids()[segment.offset() + i])) {
-                    input.putShort(Float.floatToFloat16(value));
+                if (!deviceToken) {
+                    for (float value : file.embedding(segment.ids()[segment.offset() + i])) {
+                        input.putShort(Float.floatToFloat16(value));
+                    }
                 }
                 pos.putInt(segment.sequence().tokens()+i);
             }
         }
-        var result = new float[draw == null ? outputs.length : 0][];
-        int drawnToken = -1;
         captured.clear();
-        try (var e = device.encoder()) {
+        var e = device.encoder();
+        boolean submitted = false;
+        try {
             boolean profiled = profileDispatches;
             if (profiled) e.profile();
-            try (var dst = x0.slice(0, input.capacity()); var p = positions.slice(0, pos.capacity())) {
-                e.upload(dst, input.array()).upload(p, pos.array());
+            // one error batch per single-row step: three slots per layer, and the device-side gather's (no allocation)
+            var errors = count == 1 ? e.batchErrors(layers.length * ERROR_SLOTS_PER_LAYER + (deviceToken ? 1 : 0)) : null;
+            if (deviceToken) {
+                // The previous step's sampler wrote its token at token[0]; the queue runs steps in order.
+                e.label("embed");
+                embedding.encode(e, token, 1, embedTable, embedBuffer, x0, D, errors);
+                e.label(null);
+                try (var p = positions.slice(0, pos.capacity())) { e.upload(p, pos.array()); }
+            } else {
+                try (var dst = x0.slice(0, input.capacity()); var p = positions.slice(0, pos.capacity())) {
+                    e.upload(dst, input.array()).upload(p, pos.array());
+                }
             }
             for (var segment : segments) cache.reserve(e, segment.sequence(), segment.count());
             var kv = cache.stats();
             highWaterPages = Math.max(highWaterPages, kv.pages() - kv.free());
-            var errors = count == 1 ? e.batchErrors(layers.length * ERROR_SLOTS_PER_LAYER) : null;
+            if (count == 1) { foldedLayers = 0; fallbackLayers = 0; }
             for (int i=0; i<layers.length; i++) layer(e, segments, i, count, i%2==0 ? x0 : x1, i%2==0 ? x1 : x0, errors, reconstruct);
             var reads = new GpuReadback[draw == null ? outputs.length : 0];
             GpuReadback drawn = null, finiteRead = null;
@@ -586,12 +984,18 @@ final class MetalGraph implements AutoCloseable {
             // the head per group); a device draw takes the last row alone.
             for (int g0 = 0; g0 < outputs.length; g0 += C24_ROWS) {
                 int g = Math.min(C24_ROWS, outputs.length - g0);
+                // Phase 3 (the maintainer, 2026-12-13): the final norm and the vocab head carry their own labels in a
+                // profile ("final-norm/norm.rms", "head/qgemm..."), apart from the layers' norms and GEMVs. Labels change
+                // no arithmetic.
+                e.label("final-norm");
                 for (int j = 0; j < g; j++) {
                     try (var row = x0.slice(2L * D * outputs[g0 + j], 2L * D); var normed = norm.slice(2L * D * j, 2L * D)) {
                         norms.encode(e, Norms.Kind.RMS, row, null, null, finalNorm, null, normed, Norms.Shape.of(1,D,epsilon));
                     }
                 }
+                e.label("head");
                 project(e, norm, head, logits, g, Epilogue.NONE, null, null,reconstruct);
+                e.label(null);
                 if (draw == null) {
                     for (int j = 0; j < g; j++) {
                         try (var row = logits.slice(4L * VOCAB * j, 4L * VOCAB)) { reads[g0 + j] = e.download(row); }
@@ -607,28 +1011,40 @@ final class MetalGraph implements AutoCloseable {
                         elementwise.binary(e, org.dynamisengine.gpu.kernels.Elementwise.Binary.ADD, logits, view, logitBias, view, biased, view);
                         from = biased;
                     }
+                    if (stepFence != null && deviceToken) awaitStepInFlight();
                     sampler.encode(e, from, token, Sampler.Shape.of(1, VOCAB), List.of(new Sampler.Draw(draw, position)));
                     try (var t = token.slice(0, 4)) { drawn = e.download(t); }
                 }
             }
-            try (var submission = device.queue().submit(e)) {
-                await(submission);
-                for (var c : captured) capture.accept(c.weight(), c.row().bytes());
-                for (int j=0; j<reads.length; j++) {
-                    result[j] = new float[VOCAB];
-                    ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
-                }
-                if (finiteRead != null && !finite(finiteRead))
-                    throw new IllegalStateException("Non-finite logits at a biased draw: C2.7's bias order holds only for finite logits");
-                if (uploadBias) loadedBias = bias;
-                if (drawn != null) drawnToken = ByteBuffer.wrap(drawn.bytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
-                long gpuNs = submission.gpuTime().map(Duration::toNanos).orElse(-1L);
-                var dispatches = profiled ? submission.dispatchTimings().stream()
-                        .map(d -> new LlamaModel.DispatchTime(d.label() == null ? "" : d.label(), d.time().toNanos())).toList()
-                        : List.<LlamaModel.DispatchTime>of();
-                lastStep = new LlamaModel.StepTiming(count, outputs.length, System.nanoTime() - started, gpuNs, dispatches);
-            }
+            long signal = stepSignal + 1;
+            if (stepFence != null) e.signal(stepFence, signal);   // after the sampler's own signal: the last command
+            var submission = device.queue().submit(e);
+            submitted = true;
+            if (stepFence != null) stepSignal = signal;
+            return new Pending(e, submission, reads, drawn, finiteRead, bias, uploadBias, profiled, count, outputs.length, started);
+        } finally {
+            if (!submitted) e.close();
         }
+    }
+
+    /** Awaits a submitted step and reads its results back; {@code check} false skips the finiteness check (a discard). */
+    private Outcome complete(Pending p, boolean check) {
+        await(p.submission);
+        for (var c : captured) capture.accept(c.weight(), c.row().bytes());
+        var result = new float[p.reads.length][];
+        for (int j=0; j<p.reads.length; j++) {
+            result[j] = new float[VOCAB];
+            ByteBuffer.wrap(p.reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
+        }
+        if (check && p.finiteRead != null && !finite(p.finiteRead))
+            throw new IllegalStateException("Non-finite logits at a biased draw: C2.7's bias order holds only for finite logits");
+        if (p.uploadBias) loadedBias = p.bias;
+        int drawnToken = p.drawn != null ? ByteBuffer.wrap(p.drawn.bytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(0) : -1;
+        long gpuNs = p.submission.gpuTime().map(Duration::toNanos).orElse(-1L);
+        var dispatches = p.profiled ? p.submission.dispatchTimings().stream()
+                .map(d -> new LlamaModel.DispatchTime(d.label() == null ? "" : d.label(), d.time().toNanos())).toList()
+                : List.<LlamaModel.DispatchTime>of();
+        lastStep = new LlamaModel.StepTiming(p.count, p.outputs, System.nanoTime() - p.started, gpuNs, dispatches);
         return new Outcome(result, drawnToken);
     }
     @Override public void close() {
@@ -637,6 +1053,9 @@ final class MetalGraph implements AutoCloseable {
         if (decodeAttention != null) decodeAttention.close();
         if (prefillAttention != null) prefillAttention.close();
         sampler.close();
+        if (ropeKv != null) ropeKv.close();
+        if (stepFence != null) stepFence.close();
+        if (embedding != null) embedding.close();
         cache.close(); attention.close(); quant.close(); skinny.close(); headGemm.close(); headSkinny.close(); elementwise.close(); reduce.close(); cast.close(); rope.close(); norms.close();
         for (var b:buffers.reversed()) b.close();
     }

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Phase 2b: builds DynamisMLKernels from the commit in kernels-pin (on its main) and installs it into MAVEN_REPOSITORY
 # under its own version (0.2.1-SNAPSHOT), which pom.xml's dynamismlkernels.version must match. Nothing is published.
-# 2b's kernel changes are Java only: the build's shader manifest (SHA-256 over every .metal, .spv and .properties entry
-# of the GPU jar, name and bytes, sorted) must equal DynamisMLKernels 0.2.0's. The pin is dropped when 0.2.1 publishes
+# The build's shader manifest (SHA-256 over every .metal, .spv and .properties entry of the GPU jar, name and bytes,
+# sorted) must equal the Phase 3 qualified build's (DynamisMLKernels 299728c; Phase 3 changes shaders, 2b changed Java only). The pin is dropped when 0.2.1 publishes
 # (Phase 3) and its bundle goes into install-bundles.sh; package-release.sh refuses to release while it exists.
 set -euo pipefail
 
 repository=${MAVEN_REPOSITORY:?Set MAVEN_REPOSITORY to the Maven repository to fill}
 here=$(cd "$(dirname "$0")" && pwd)
 commit=$(tr -d '[:space:]' < "$here/kernels-pin")
-expected_manifest=b6888c46df9c9b26d41a4b38a8d7c8f6a6b858b98f0f09542b21c51c4a27273d   # DynamisMLKernels 0.2.0
+expected_manifest=7214d99f2754767290ae6729e653161c9340b6a945cd88f95c0f9cac338619fb   # the Phase 3 qualified build's kernels
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "kernels-pin must hold a full commit SHA: $commit" >&2; exit 1; }
 want=$(python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).getroot().find("{*}properties/{*}dynamismlkernels.version").text)' "$here/../../pom.xml")
 
@@ -34,5 +34,5 @@ with zipfile.ZipFile(sys.argv[1]) as z:
 print(hashlib.sha256(''.join(f'{h}  {n}\n' for n, h in entries).encode()).hexdigest())
 PY
 )
-[[ "$manifest" == "$expected_manifest" ]] || { echo "shader change: manifest $manifest, expected 0.2.0's $expected_manifest" >&2; exit 1; }
-echo "DynamisMLKernels $version built from $commit and installed in $repository; shader manifest = 0.2.0's ($manifest)"
+[[ "$manifest" == "$expected_manifest" ]] || { echo "shader change: manifest $manifest, expected the qualified build's $expected_manifest" >&2; exit 1; }
+echo "DynamisMLKernels $version built from $commit and installed in $repository; shader manifest = the qualified build's ($manifest)"
