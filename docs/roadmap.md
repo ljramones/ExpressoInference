@@ -4,6 +4,14 @@ The phase plan: each phase's goal, dependencies, scope, exit gate and relative s
 and the README's "Roadmap and status" section summarises it with projected dates. Sizes compare phases with one another
 and carry no time estimate; the README's dates are projections from the pace so far, not commitments.
 
+## Handoff to Barista and Cupping · 16 December 2026
+
+EI 0.3.0 closed Phase 3 at tier 2. Barista B0–B2 keeps its 0.2.0 blocking-generation baseline for the direct and loopback comparison on the approved M4 Max. Use the shared GPU lock between engine timing windows. Evaluate 0.3.0 separately before changing the pin. Two requests must share one model load and use distinct sessions. [Barista roadmap](https://github.com/ljramones/Barista/blob/main/docs/roadmap/Barista-Roadmap.md)
+
+Phase 5 can overlap Phase 4 once 1, 2b and 3 are available. The Phase 4 result and the serving prerequisites below gate 5b-1. Barista can exercise committed streaming and cancellation on that bundle and chat on Phase 5 with 5b-2. B3 closes after both. As of 16 December, the README projects Phase 4 around 21 December, Phase 5 around 23 December and Phase 7 around 30 December. Both 5b-1 and Barista 1.0 have open dates. [Engine schedule](../README.md)
+
+EI can release independently. For integrated B4/S6 qualification, pin one EI bundle, Barista build and Cupping scanner candidate. Link the canonical scan report, service admission decision and generation receipt by digest or stable ID. Record the GGUF SHA-256, scanner rules and profile, tokenizer, selected template, renderer and policy versions alongside the builds. Cupping S6 records separate decisions for scanner distribution, Barista admission and EI compatibility. Barista owns Q1–Q6. Its proposed Q6 requires a median paired served/direct decode ratio of at least 0.98 at each of 4K and 32K on the same incremental path, subject to Larry’s acceptance. Phase 3 rates describe standalone decode. [Cupping roadmap](https://github.com/ljramones/Cupping/blob/main/docs/roadmap/Cupping-Roadmap.md)
+
 ## Order and dependencies
 
 | # | Phase | Depends on | Relative size |
@@ -44,7 +52,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 | R | 2026-12-09 | 2026-12-09 | 3 | NNJava `v0.1.0` (`c9aa0b1`), ExpressoInference `v0.1.0` (`32f9a09`) and NNJavaBridge `v0.1.0` (`a351605`) published. Every bundle was reproducible and leak-scanned, and every download verified. NNJava took 3 attempts: build-info wasn't reproducible and the verifier missed a module, then a scratch path was found. The bridge took 2 (bundle README title). Along the way: the DynamisGPU rename fixes, the home-path guard in all six repos, and the bounds derived from the spread across orders. |
 | 2a | 2026-12-09 | 2026-12-12 | 1 | GO from the maintainer 2026-12-09. Design rules added at the start: the per-operation admission thresholds and a partition count set by key count. W1 (the C2.1 GEMV order) done 2026-12-09: DynamisMLKernels #7, `phase2a/w1-report.md`; 4K decode 0.5–1.3% below 0.1.x. Released DynamisMLKernels `v0.2.0` and ExpressoInference `v0.2.0`; the contract v2 captures frozen in both modes. Gate passed 2026-12-12 on the published 0.2.0: decode 1.059× (4K) and 1.073× (32K) PR #5, 32K prompt 466.8 tok/s. |
 | 2b | 2026-12-12 | 2026-12-13 | 1 | Correctness gates all met in both modes (bits 28/28 on the final head; growth, admission, forks, masks and bias, zero allocation). Timing from an overnight run (138 runs at 32K, display on/off blocks) and a 16K probe. Long-context stability met within each display state (0.47% and 0.60% across sets). Growth pause 190–198 ms at 32K and 734–743 ms at 128K. The 1K–32K straight-line fit was not met as specified (+2.60% at 16K), explained by a GPU clock state; the maintainer closed the row with that exception. The 32K flip was diagnosed as a GPU clock state. EI #23 `c9e194d`, NNJava #27 `a58d64b`. Evidence: `phase2b/gate-evidence-2b-2026-12-12.md`. |
-| 3 | — | — | — | |
+| 3 | — | 2026-12-15 | — | Closed at tier 2 at both depths. [0.3.0 release notes](release-notes-0.3.0.md) |
 | 4 | — | — | — | |
 | 5 | — | — | — | |
 | 6 | — | — | — | |
@@ -349,7 +357,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   4. uint4 loads in `gemm_q4k_kv`.
   5. A concurrent dispatch encoder with buffer barriers in DynamisGPU, after a launch-cost probe (≈0.2–0.7 ms).
   6. Command replay (`GpuRecording`) for the decode step.
-  7. A repacked-weight cache keyed by GGUF SHA-256 and kernel version, for load time.
+  7. A repacked-weight cache keyed by GGUF SHA-256 and kernel version, for load time. When implemented, exercise a valid hit, a stale entry and damaged data. Verify that EI rejects or rebuilds invalid entries and independently validates the selected artifact. Cupping’s report identifies the source GGUF bytes. Barista B9 checks current eligibility before a warm load or resident reuse.
 
   Every kernel takes shapes as parameters (amendment F). The 8B fused kernels become specializations the planner selects.
 
@@ -525,9 +533,12 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - the token IDs equal the pinned llama.cpp renderer's;
   - the reported prompt length equals the number of IDs;
   - the template digest matches the GGUF's template string.
+- **Integrated selection test (Barista B3/B9, Cupping S2).** Use a reviewed default and an unreviewed named template in one GGUF. Cupping reports both. Have Barista request the approved template explicitly and withhold the unauthorized use. Demonstrate which exact template EI evaluates and that restricted renderer operations are enforced, including a negative test for a prohibited operation on an inert fixture. Record the selected digest, renderer version, exact IDs and count. Equal prompt IDs alone leave selection and restrictions unproven. Withhold the affected service capability when either property cannot be verified.
 - **Size (relative):** S, within Phase 5.
 
 ### Phase 6: Families, Qwen3 dense and Gemma 3
+
+For each family here and in Phases 10–12, give Barista and Cupping the actual tensor types, templates and package layout used in qualification. Before Barista advertises a use, compare those inputs with Cupping’s tested matrix and extend any GGUF checks required by policy. Cupping S8 separately evaluates a second container format.
 
 - **Carried from W3 (2026-12-10):** measure C2.5 prefill at head dimension 256 (Gemma 3). Every W3 cell was head dimension 128; D 256 is conformance-tested but its speed is unmeasured.
 
@@ -588,7 +599,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **Fitting:** the coefficients are fitted from measured steps on each device and published with the scheduler.
     - **Admission:** appends (prefill-form rows over a long prefix) are admitted only while every decoding session stays within its latency target.
   - **Per session:** streaming and cancellation.
-  - **Barista's queue** submits sessions to the engine's batching scheduler (the engine owns physical scheduling; Barista owns service-level scheduling). Phase 5b-1's API and its gates are unchanged.
+  - **Barista's queue** submits sessions to the engine's batching scheduler (the engine owns physical scheduling; Barista owns service-level scheduling). Barista B7 rechecks each pinned revision’s eligibility and permitted sharing domain before service. Scanning stays outside batch execution. Phase 5b-1's API and its gates are unchanged.
   - **Observability (2026-12-13):** queue time, batch occupancy, preemptions, scheduler decisions and KV-cache usage, added to Phase 3's metrics snapshot and JFR events under the same rules (no bit changes; overhead measured).
   - **Chunked prefill (2026-12-11):** the scheduler interleaves prompt chunks with decode, so a long prompt doesn't stall the sessions already decoding.
   - **Vector path against matrix units (2026-12-09; restated by D9, 2026-12-11):**
@@ -726,7 +737,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **13.3 AOT compilation** of ExpressoInference.
   - **13.4 A standalone native executable.**
   - **13.5 A C-compatible shared library** (`@CEntryPoint`) and its public ABI.
-  - **13.6 A containerized inference service,** with Barista's server (a cross-project item, agreed with Barista).
+  - **13.6 A containerized inference service,** with Barista’s server. EI supplies engine support. Barista B8 owns the final service distribution and deployment tests. Cupping S7 qualifies a native scanner independently. Include the JVM dependency in any service profile that ships a JVM worker.
   - **13.7 Cross-platform build and distribution.**
     - **Packaging:** a self-contained distribution first.
     - A literal single-file executable remains an objective until the native libraries and shader resources are
