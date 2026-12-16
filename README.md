@@ -59,19 +59,20 @@ Why: in Phase 2b's overnight run, display-on runs were 2.3% slower at 32K, and b
 | 2a | Deterministic kernels, contract v2, fast exact mode | Done | 2026-12-12 |
 | 2b | Serving foundation (KV growth, masks, zero allocation) | Done | 2026-12-13 |
 | 3 | Decode speed (closed at tier 2: 81.56 / 46.23 tok/s) | Done | 2026-12-15 |
-| 4 | Prompt-lookup speculation (with shared-read attention and a GPU-resident verify loop) | Planned | ~2026-12-16 |
-| — | Load time (a parallel repack, then a repacked-weight cache) | Planned | — |
-| 7b | Prompt processing and time to first token | Planned | after 7 |
-| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-21 |
-| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-24 |
-| 7 | Batching and serving | Planned | ~2026-12-28 |
-| 8 | Structured output | Planned | ~2026-12-31 |
-| 9 | Drafter speculation | Planned | ~2027-01-03 |
-| 10 | Mixture-of-experts models | Planned | ~2027-01-07 |
-| 11 | gpt-oss | Planned | ~2027-01-10 |
-| 12 | Hybrid linear-attention models | Planned | ~2027-01-14 |
+| 4 | Prompt-lookup speculation (with shared-read attention and a GPU-resident verify loop) | Planned | ~2026-12-21 |
+| — | Load time (a parallel repack, then a repacked-weight cache; alongside Phase 4) | Planned | ~2026-12-19 |
+| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-23 |
+| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-26 |
+| 7 | Batching and serving | Planned | ~2026-12-30 |
+| 7b | Prompt processing and time to first token | Planned | ~2027-01-02 |
+| 8 | Structured output | Planned | ~2027-01-05 |
+| 9 | Drafter speculation | Planned | ~2027-01-08 |
+| 10 | Mixture-of-experts models | Planned | ~2027-01-12 |
+| 11 | gpt-oss | Planned | ~2027-01-15 |
+| 12 | Hybrid linear-attention models | Planned | ~2027-01-19 |
+| 13 | Native compilation and deployment (GraalVM Native Image) | Planned | not yet scheduled |
 
-*Dates are projections from the pace so far, revised at each phase gate, not commitments. Last revised at 2a's close (2026-12-12); the revision at 3's close is pending. Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
+*Dates are projections from the pace so far, revised at each phase gate, not commitments. Last revised at Phase 3's close (2026-12-16). Phase 4's date assumes the shared-read multi-row attention kernel works on its first design (the Phase 3 shared-KV mappings did not). If it misses, the fallback is drafting off at long context, which needs a gate amendment; Phase 4 and everything after it would move. Phase 13 is scheduled after Phase 5's gate, from its feasibility spike. Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
 
 What the measurements found along the way, including the hypotheses they disproved, is in the [research log](docs/research-log.md).
 
