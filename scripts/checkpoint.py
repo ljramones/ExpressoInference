@@ -94,8 +94,13 @@ def main():
     p.add_argument('--seconds',type=float,default=0)
     p.add_argument('--generation-cycles',type=int,default=2)
     p.add_argument('--generation-seconds',type=float,default=0)
+    p.add_argument('--text-sources',type=Path,help='Phase 5x: prompt IDs from the original text (Gate A source blobs) '
+                   'through the engine tokenizer, checked against --tokens before the model opens')
+    p.add_argument('--refuse-at',type=int,help='Phase 5x Gate E: change text-path ID N; the run must stop at the ledger '
+                   'check, never open the model and never call prefill (no GPU, so no lock)')
     a=p.parse_args()
-    require_benchmark_lock()
+    if a.refuse_at is not None and a.text_sources is None: p.error('--refuse-at needs --text-sources')
+    if a.refuse_at is None: require_benchmark_lock()
     cpfile=MODULE/'target/runtime-cp.txt'
     jars=[j for j in (MODULE/'target').glob('expresso-inference-*.jar') if not j.name.endswith('-sources.jar')]
     if len(jars)!=1 or not cpfile.is_file(): raise ValueError('Build public module and generate target/runtime-cp.txt')
@@ -106,6 +111,9 @@ def main():
     subprocess.run(['javac','--release','25','-cp',cp,'-d',cls,MODULE/'examples/CheckpointRun.java'],check=True)
     command=['java','--enable-native-access=ALL-UNNAMED','-Xmx10g','-cp',str(cls)+os.pathsep+cp,'CheckpointRun',
                     str(a.model.resolve()),str(a.tokens.resolve()),str(a.depth),str(a.cycles),str(a.seconds),a.precision,str(a.out),str(a.generation_cycles),str(a.generation_seconds)]
+    if a.text_sources is not None:
+        command+=['--text-sources',str(a.text_sources.resolve())]
+        if a.refuse_at is not None: command+=['--refuse-at',str(a.refuse_at)]
     with a.model.open('rb') as f:
         from hashlib import file_digest
         modelhash=file_digest(f,'sha256').hexdigest()
@@ -114,7 +122,12 @@ def main():
                   jar_sha256=sha256(jars[0].read_bytes()).hexdigest(),
                   runtime_jars={Path(p).name:sha256(Path(p).read_bytes()).hexdigest() for p in cpfile.read_text().strip().split(os.pathsep)},
                   revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=MODULE,text=True).strip())
+    if a.text_sources is not None:
+        metadata['text_sources']={f.name:sha256(f.read_bytes()).hexdigest() for f in sorted(a.text_sources.iterdir()) if f.is_file()}
     (a.out/'environment.json').write_text(json.dumps(metadata,indent=2)+'\n')
+    if a.refuse_at is not None:
+        refuse(a,command)
+        return
     with (a.out/'process.log').open('w') as log:
         env=dict(os.environ,NNJAVA_EXPECT_HOST_GATE='1')
         with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True,env=env) as process:
@@ -152,8 +165,46 @@ def main():
                                tok_s=cursor*1e9/generated_ns,mean_complete_step_ms=generated_ns/(cursor*1e6),
                                mean_first_select_ms=sum(int(g['first_select_ns']) for g in gen)/(len(gen)*1e6),
                                mean_first_complete_ms=sum(int(g['first_complete_step_ns']) for g in gen)/(len(gen)*1e6))
+    calls=json.loads((a.out/'calls.json').read_text())
+    if not calls['model_opened'] or calls['prefill_calls']<1: raise ValueError(f'Incomplete public run: {calls}')
+    if a.text_sources is not None:
+        text=json.loads((a.out/'text-path.json').read_text())
+        if not (text['verified'] is True and text['first_mismatch']==-1 and text['ids']==a.depth+128
+                and text['ledger_ids_sha256']==text_ledger_sha(a.tokens)):
+            raise ValueError(f'The text path was not verified against the ledger: {text}')
+        summary['text_path']=dict(prompt_ids_sha256=text['prompt_ids_sha256'],continuation_ids_sha256=text['continuation_ids_sha256'],
+                                  ledger_ids_sha256=text['ledger_ids_sha256'],prefill_calls=calls['prefill_calls'])
     (a.out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
     print(summary)
+
+
+def text_ledger_sha(tokens):
+    """SHA-256 of the ledger's IDs as little-endian int32 (as CheckpointRun records it)."""
+    with tokens.open() as f: ids=[int(r['input_token']) for r in csv.DictReader(f)]
+    raw=array('i',ids)
+    if sys.byteorder!='little': raw.byteswap()
+    return sha256(raw.tobytes()).hexdigest()
+
+
+def refuse(a,command):
+    """Gate E: the corrupted text path must stop at the ledger check, at its index, before anything executes."""
+    with (a.out/'process.log').open('w') as log:
+        rc=subprocess.run(command,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT).returncode
+    text=json.loads(require(a.out/'text-path.json','text-path record').read_text())
+    calls=json.loads(require(a.out/'calls.json','calls record').read_text())
+    kind='Prompt' if a.refuse_at<a.depth else 'Teacher-forced'
+    message=f'{kind} ID {a.refuse_at} is '
+    executed=sorted(f.name for f in a.out.iterdir() if f.name.startswith('logits-') or f.name in ('prefill.csv','startup.csv','completed'))
+    checks=dict(exit_nonzero=rc!=0,message=message in (a.out/'process.log').read_text(),
+                first_mismatch=text['first_mismatch']==a.refuse_at,not_verified=text['verified'] is False,
+                model_never_opened=calls['model_opened'] is False,prefill_never_called=calls['prefill_calls']==0,
+                no_execution_files=not executed)
+    result=dict(refuse_at=a.refuse_at,exit=rc,checks=checks,executed_files=executed,
+                prompt_ids_sha256=text['prompt_ids_sha256'],continuation_ids_sha256=text['continuation_ids_sha256'],
+                passed=all(checks.values()))
+    (a.out/'refusal.json').write_text(json.dumps(result,indent=2)+'\n')
+    print(result)
+    if not result['passed']: raise ValueError(f'The wrong ID at {a.refuse_at} was not refused before execution: {checks}')
 
 
 if __name__=='__main__':main()

@@ -119,7 +119,8 @@ class ReceiptTest {
                 Map.of("attention.decode", "c24"), Map.of("expresso.foldRopeKv", "true"), "Apple M4 Max", "Mac OS X 26.0 aarch64",
                 "25A123b", "25");
         var request = new Receipt.Request(0, 4096, "aa", 128, 128, "bb", LlamaModel.FinishReason.LENGTH);
-        return new Receipt("0.2.0", "v2", LlamaModel.NumericMode.DEFAULT, "0.2.1", "cc", "2.1.0", "dd", "ee", null,
+        return new Receipt("0.2.0", "v2", LlamaModel.NumericMode.DEFAULT, "0.2.1", "cc", "2.1.0", "dd", "ee",
+                "0.1.0", "burr.llama31-bpe.v1", "ff", null,
                 sampling, execution, request);
     }
 
@@ -138,6 +139,10 @@ class ReceiptTest {
         assertTrue(lines.contains("execution.flag.expresso.foldRopeKv=true"));
         assertTrue(lines.contains("execution.route.attention.decode=c24"));
         assertTrue(lines.contains("chatTemplate.sha256=null"), "no template is applied before Phase 5b-2");
+        assertTrue(lines.contains("tokenizer.sha256=ee"), "the 0.3.0 key keeps its meaning");
+        assertTrue(lines.contains("tokenizer.library.version=0.1.0"));
+        assertTrue(lines.contains("tokenizer.definition.schema=burr.llama31-bpe.v1"));
+        assertTrue(lines.contains("tokenizer.definition.sha256=ff"));
         assertTrue(lines.contains("request.finishReason=LENGTH"));
     }
 

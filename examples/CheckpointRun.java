@@ -1,16 +1,45 @@
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.HexFormat;
 import org.dynamisengine.nn.inference.llama31metal.LlamaModel;
+import org.dynamisengine.nn.inference.llama31metal.LlamaTokenizer;
 
-/** Standalone consumer of the packaged public API; measured decode includes all FP32 logits on the host. */
+/**
+ * Standalone consumer of the packaged public API; measured decode includes all FP32 logits on the host.
+ * <p>
+ * Saved-ID run (9 arguments): the prompt and the 128 advancing IDs are read from tokens.csv. Text-path run (Phase 5x,
+ * Gates A, C and E), with {@code --text-sources DIR}: the IDs come from the original prompt text through the engine's
+ * tokenizer, and every ID must equal tokens.csv (the frozen ledger) before the model is opened. The verified prompt goes
+ * to prefill and its own 128 continuation IDs are decoded. {@code --refuse-at N} changes text-path ID N in memory; the run
+ * must then stop at the ledger check, and it never opens the model. calls.json records what actually executed.
+ */
 public final class CheckpointRun {
+    /** Gate A recipe (Burr's EI-5x handoff): DynamisGPU 0d7c7f56d110a87d6f38ae1d2201b4c1f2b0800b blobs. */
+    private static final String SHORT_SHA256="7c6177d28349afc815a58635c8021d8fe1766efb1ec1efc4423dddafdece0cf5";
+    private static final String EXTRA_SHA256="39ceadf10c72c5f598d6d9f39c6e99a5b07bc0e48911834cc43d3ac9a6a2f2ce";
+    private static boolean modelOpened;
+    /** Calls that feed the prompt to the model: prefill, and append of the same prefix for the extra 4K rows. */
+    private static int prefillCalls;
+
     private static void require(boolean ok,String message) { if (!ok) throw new IllegalStateException(message); }
 
     public static void main(String[] args) throws Exception {
-        if (args.length!=9) throw new IllegalArgumentException("GGUF tokens.csv depth cycles minimum-seconds packed|direct output generation-cycles generation-seconds");
+        if (args.length!=9 && args.length!=11 && args.length!=13) throw new IllegalArgumentException(
+            "GGUF tokens.csv depth cycles minimum-seconds packed|direct output generation-cycles generation-seconds [--text-sources DIR [--refuse-at N]]");
+        Path out=Files.createDirectories(Path.of(args[6]));
+        try { run(args,out); }
+        finally {
+            // What executed, observed (not assumed): written on every exit, including a refused prompt.
+            Files.writeString(out.resolve("calls.json"),"{\"model_opened\": "+modelOpened+", \"prefill_calls\": "+prefillCalls+"}\n");
+        }
+    }
+
+    private static void run(String[] args, Path out) throws Exception {
         Path file=Path.of(args[0]);
         var csv=Files.readAllLines(Path.of(args[1]));
         require(csv.getFirst().equals("position,input_token"),"Invalid token inventory");
@@ -29,8 +58,16 @@ public final class CheckpointRun {
             case "packed" -> LlamaModel.PrefillPrecision.PACKED;
             default -> throw new IllegalArgumentException("Invalid prefill precision");
         };
-        Path out=Files.createDirectories(Path.of(args[6]));
+        if (args.length>9) {
+            require(args[9].equals("--text-sources") && (args.length==11 || args[11].equals("--refuse-at")),"Unknown option");
+            int refuseAt=args.length==13?Integer.parseInt(args[12]):-1;
+            require(refuseAt<ids.length,"--refuse-at is past the ledger");
+            // From here on, ids is the text path's own sequence; the ledger only checked it.
+            ids=textPath(file,Path.of(args[10]),depth,ids,refuseAt,out);
+            require(refuseAt<0,"A wrong ID at "+refuseAt+" passed the ledger check");
+        }
         int[] prefix=Arrays.copyOf(ids,depth);
+        modelOpened=true;
         try (var model=LlamaModel.open(file,ids.length,precision)) {
             var load=model.loadTimes();
             raceSessionOwnership(model);
@@ -54,12 +91,14 @@ public final class CheckpointRun {
                 int[] selected=depth==4096?new int[]{0,63,64,511,depth-1}:new int[]{depth-1};
                 // Measure the ordinary prefix with only the last head row, then capture any extra positions separately.
                 long start=System.nanoTime();
+                prefillCalls++;
                 var last=seq.prefill(prefix);
                 long prefixNs=System.nanoTime()-start;
                 Files.writeString(out.resolve("prefill.csv"),"tokens,wall_ns\n"+depth+","+prefixNs+"\n");
                 dump(out,depth-1,last);
                 if(selected.length>1) {
                     seq.truncate(0);
+                    prefillCalls++;
                     var vectors=seq.append(prefix,selected);
                     for(int i=0;i<selected.length;i++) dump(out,selected[i],vectors[i]);
                     require(Arrays.equals(last,vectors[selected.length-1]),"Additional captured rows changed prefix-end logits");
@@ -141,6 +180,55 @@ public final class CheckpointRun {
             }
         }
         Files.writeString(out.resolve("completed"),"ok\n");
+    }
+
+    /**
+     * Gate A on the text path: rebuild both prompt sources from the original bytes, encode them with the engine's
+     * tokenizer (BOS on, special tokens off), slice them to the ledger's layout and compare every ID with the ledger.
+     * Records the source digests and the prompt and continuation ID digests in text-path.json, then refuses a mismatch.
+     */
+    private static int[] textPath(Path gguf, Path src, int depth, int[] ledger, int refuseAt, Path out) throws Exception {
+        byte[] readme=Files.readAllBytes(src.resolve("README.md")), prim=Files.readAllBytes(src.resolve("docs_primitives.md"));
+        byte[] comp=Files.readAllBytes(src.resolve("docs_compute-runtime.md")), road=Files.readAllBytes(src.resolve("docs_roadmap.md"));
+        String joined=new String(readme,StandardCharsets.UTF_8)+"\n\n"+new String(prim,StandardCharsets.UTF_8);
+        String shortText=joined.substring(0,joined.offsetByCodePoints(0,40_000));
+        var extra=new java.io.ByteArrayOutputStream();
+        extra.writeBytes(prim); extra.writeBytes(new byte[]{'\n','\n'}); extra.writeBytes(comp);
+        extra.writeBytes(new byte[]{'\n','\n'}); extra.writeBytes(road);
+        require(sha(shortText.getBytes(StandardCharsets.UTF_8)).equals(SHORT_SHA256),"The short prompt source is not the Gate A source");
+        require(sha(extra.toByteArray()).equals(EXTRA_SHA256),"The extra prompt source is not the Gate A source");
+        var tokenizer=LlamaTokenizer.load(gguf);
+        int[] shortIds=tokenizer.encode(shortText,true,false);
+        int[] ids;
+        if (depth==4096) {
+            require(shortIds.length>=4224,"The short source gave too few IDs");
+            ids=Arrays.copyOf(shortIds,4224);
+        } else {
+            int[] extraIds=tokenizer.encode(new String(extra.toByteArray(),StandardCharsets.UTF_8),true,false);
+            require(depth==32768 && extraIds.length>=28673 && shortIds.length>=4224,"The 32K sources gave too few IDs");
+            ids=new int[32896];
+            System.arraycopy(extraIds,0,ids,0,28673);
+            System.arraycopy(shortIds,1,ids,28673,4223);   // drops the short source's BOS (the historical boundary)
+        }
+        if (refuseAt>=0) ids[refuseAt]^=1;   // Gate E: a disposable wrong ID, in memory only
+        int at=ids.length==ledger.length?Arrays.mismatch(ids,ledger):Math.min(ids.length,ledger.length);
+        String promptSha=idSha(Arrays.copyOf(ids,depth)), continuationSha=idSha(Arrays.copyOfRange(ids,depth,ids.length));
+        Files.writeString(out.resolve("text-path.json"),"{\"short_source_sha256\": \""+SHORT_SHA256+"\", \"extra_source_sha256\": \""
+            +EXTRA_SHA256+"\", \"ids\": "+ids.length+", \"prefill_ids\": "+depth+", \"prompt_ids_sha256\": \""+promptSha
+            +"\", \"continuation_ids_sha256\": \""+continuationSha+"\", \"ledger_ids_sha256\": \""+idSha(ledger)
+            +"\", \"refuse_at\": "+refuseAt+", \"first_mismatch\": "+at+", \"verified\": "+(at<0)+"}\n");
+        if (at>=0) throw new IllegalStateException((at<depth?"Prompt":"Teacher-forced")+" ID "+at+" is "
+            +(at<ids.length?ids[at]:"absent")+", the ledger has "+(at<ledger.length?ledger[at]:"absent")+" (checked before execution)");
+        return ids;
+    }
+
+    private static String sha(byte[] b) throws Exception { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(b)); }
+
+    /** SHA-256 of the IDs as little-endian int32 (the Gate A ID digest). */
+    private static String idSha(int[] ids) throws Exception {
+        var b=ByteBuffer.allocate(4*ids.length).order(ByteOrder.LITTLE_ENDIAN);
+        for (int id:ids) b.putInt(id);
+        return sha(b.array());
     }
 
     private static void measureGeneration(LlamaModel.Session session, float[] last, int depth, int minCycles,
