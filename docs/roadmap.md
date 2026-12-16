@@ -24,7 +24,8 @@ EI can release independently. For integrated B4/S6 qualification, pin one EI bun
 | 3·O | Observability: a Phase 3 slice after its gate work, off the critical path; Phase 7 extends it (added 2026-12-13) | 2b | S |
 | 4 | Speculative I: prompt-lookup drafter | 2b | M |
 | 5 | General llama (with 5b-2, chat rendering for Barista) | 1, 2b, 3 | L |
-| 5b-1 | Engine API for Barista, current Llama model: incremental output, cancellation, finish reason and receipt, inspection, release, capabilities (2026-12-14; the server is Barista's B3) | 3, 4; 2b's admission and sampler; 3·O's receipt; 3's sampler fix | S |
+| 5x | Adopt the shared tokenizer: EI's tokenizer moves to the library Burr, shared with NNJava and later consumers (added 2026-12-16) | Burr's T3 release (0.1.0) | S |
+| 5b-1 | Engine API for Barista, current Llama model: incremental output, cancellation, finish reason and receipt, inspection, release, capabilities (2026-12-14; the server is Barista's B3) | 3, 4, 5x; 2b's admission and sampler; 3·O's receipt; 3's sampler fix | S |
 | 5b-2 | Chat rendering and exact prompt length for Barista (with Phase 5) | 5 | S (within 5) |
 | 6 | Families: Qwen3 dense, Gemma 3 | 5 | M–L |
 | 7 | Batched decode across sessions, within the invariance width | 2b, 4, 5, 5b-1 | M |
@@ -53,6 +54,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 | 2a | 2026-12-09 | 2026-12-12 | 1 | GO from the maintainer 2026-12-09. Design rules added at the start: the per-operation admission thresholds and a partition count set by key count. W1 (the C2.1 GEMV order) done 2026-12-09: DynamisMLKernels #7, `phase2a/w1-report.md`; 4K decode 0.5–1.3% below 0.1.x. Released DynamisMLKernels `v0.2.0` and ExpressoInference `v0.2.0`; the contract v2 captures frozen in both modes. Gate passed 2026-12-12 on the published 0.2.0: decode 1.059× (4K) and 1.073× (32K) PR #5, 32K prompt 466.8 tok/s. |
 | 2b | 2026-12-12 | 2026-12-13 | 1 | Correctness gates all met in both modes (bits 28/28 on the final head; growth, admission, forks, masks and bias, zero allocation). Timing from an overnight run (138 runs at 32K, display on/off blocks) and a 16K probe. Long-context stability met within each display state (0.47% and 0.60% across sets). Growth pause 190–198 ms at 32K and 734–743 ms at 128K. The 1K–32K straight-line fit was not met as specified (+2.60% at 16K), explained by a GPU clock state; the maintainer closed the row with that exception. The 32K flip was diagnosed as a GPU clock state. EI #23 `c9e194d`, NNJava #27 `a58d64b`. Evidence: `phase2b/gate-evidence-2b-2026-12-12.md`. |
 | 3 | 2026-12-12 | 2026-12-15 | 1 | Closed at tier 2 at both depths (the maintainer's gate decisions, 2026-12-15): decode 81.56 tok/s at 4K and 46.23 at 32K, against tier 2's 78 and 45.3. Fast exact within D8's bound (decode time 1.083× default at 4K and 0.996× at 32K; limit 1.15). The warm load (≤ 3 s) was missed and is carried forward to the post-gate load item (cause: the single-threaded repack). Released DynamisMLKernels `v0.2.1` and ExpressoInference `v0.3.0` on 2026-12-16; outputs bit-identical to 0.2.0 in both modes. [0.3.0 release notes](release-notes-0.3.0.md) |
+| 5x | 2026-12-16 | 2026-12-16 | 1 | Approved by the maintainer for the 0.4.0 release (2026-12-16), on conditions met by that release: Burr 0.1.0's published files byte-identical to the qualified staged ones; the 0.4.0 release build passes Gate C on its own jar; Gate E timing recorded under protocol v2. Gates A–E on Burr 0.1.0's staged bytes: every ledger ID equal through the text path (4,224 and 32,896); Burr's conformance suite and the llama.cpp oracle through the adapter; the four live captures byte-identical (28/28); the pinned identity and version enforced; wrong IDs refused before the model opens. Additional evidence: a differential fuzz against EI 0.3.0's tokenizer, 2,682,288 comparisons, 0 differences. [0.4.0 release notes](release-notes-0.4.0.md) |
 | 4 | — | — | — | |
 | 5 | — | — | — | |
 | 6 | — | — | — | |
@@ -481,6 +483,21 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Java heap:** 70B repack memory.
 - **Size (relative):** L.
 
+### Phase 5x: Adopt the shared tokenizer, Burr (2026-12-16)
+
+- **Why:** one tokenizer for every Dynamis consumer. EI 0.3.0's tokenizer moves to the library [Burr](https://github.com/ljramones/Burr), which EI, NNJava and later consumers share, so a model sees the same token IDs in every product. Burr's roadmap defines its stages and this phase's gate ([Burr roadmap](https://github.com/ljramones/Burr/blob/main/docs/roadmap/Burr-Roadmap.md), section 5x).
+- **Ownership:**
+  - **Burr:** the tokenization algorithm, the reusable llama.cpp conformance suite and the character data.
+  - **The engine:** GGUF validation, prompt preparation, chat rendering (5b-2), execution and KV reuse. It keeps an adapter parity check, the original prompt fixtures and the four frozen captures.
+- **Depends on:** Burr's T3 release, pinned by SHA-256 in `.github/scripts/install-bundles.sh`. Releases go layer by layer with the maintainer's approval, Burr first.
+- **In:**
+  - `LlamaTokenizer` keeps its public methods and delegates encode and decode to Burr. It refuses a Burr jar whose version is not the build's pin.
+  - The receipt keeps `tokenizer.sha256` (the GGUF `tokenizer.*` metadata in file order, without the chat template) and adds `tokenizer.library.version`, `tokenizer.definition.schema` and `tokenizer.definition.sha256` (Burr's definition identity, independent of metadata order). The two digests never compare.
+  - The capture driver's text path: prompt text through the engine's tokenizer, every ID checked against the frozen ledger before the model opens, the verified prompt to prefill.
+- **Gate (checks A–E):** A, the original 4K and 32K prompt text gives every ledger ID at the prefill boundary; B, Burr's conformance suite and the llama.cpp oracle pass through the adapter; C, the four live captures are byte-identical (no re-freeze); D, the packaged engine loads the approved Burr and refuses a wrong version and a wrong definition identity; E, a wrong ID is refused before execution, and CPU timings are recorded separately from correctness.
+- **Later (Burr's stages):** incremental encoding (for Phase 7's prefix reuse), allocation reduction, memoization and an ASCII fast path are Burr's work; EI measures the integration in Phases 7 and 7b. Before NNJava adopts Burr, the exact version pin is reviewed: acceptance by definition identity plus conformance would let NNJava and EI share a classpath.
+- **Size (relative):** S.
+
 ### Phase 5b-1: Engine API for Barista, current Llama model (2026-12-14; replaces the minimal server)
 
 - **Ownership (the maintainer, 2026-12-14):**
@@ -492,7 +509,8 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 - **Depends on:**
   - 3 and 4 (pipelined decode and the speculative path in their final form);
   - 2b (admission with typed refusals: `admit(int)` and typed page refusal, released publicly here; the device sampler, C2.7);
-  - Phase 3's observability slice (the base of the receipt) and its sampler fix (a slot is reused only after DynamisGPU retires its submission).
+  - Phase 3's observability slice (the base of the receipt) and its sampler fix (a slot is reused only after DynamisGPU retires its submission);
+  - 5x (the tokenizer from the released Burr; the receipt records the Burr version beside DynamisMLKernels and DynamisGPU).
 - **In** (the numbers refer to Barista's requirements):
   - **Incremental generation (3).** Committed tokens are delivered in order through a callback or an iterator.
     - Nothing speculative is ever delivered: Phase 4's drafts appear only after acceptance.

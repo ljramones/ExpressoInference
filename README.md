@@ -16,10 +16,11 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 ## Roadmap and status
 
-**Where we are (2026-12-15):** Phases 2a, 2b and 3 are done.
+**Where we are (2026-12-16):** Phases 2a, 2b, 3 and 5x are done.
 - **2a, the deterministic foundation:** same-device determinism; batch invariance proven in the engine on every row of passes of up to 16 tokens at 4K and 32K; a fast exact mode for identical results across devices.
 - **2b, the serving foundation:** growable KV with admission and a typed refusal at the memory ceiling; logit masks and bias; a multi-row vocabulary head; seeds on fork; zero allocation per decode step.
 - **3, decode speed (0.3.0):** pipelined decode (the host prepares step n+1 while the GPU runs step n), fast kernel routes for single-token decode, the stacked q|k|v projection, decode pipelines created at load, and an observability slice (metrics, JFR events, a reproducibility receipt per request). Every change is bit-identical to 2a's frozen captures in both modes. Phase 3 closed at its tier 2 at both depths.
+- **5x, the shared tokenizer (0.4.0):** the tokenizer moved to the library [Burr](https://github.com/ljramones/Burr), shared with NNJava and later consumers. Token IDs and outputs are unchanged: the four frozen captures are byte-identical, and a differential fuzz against 0.3.0's tokenizer found no difference. The receipt records the Burr version and its definition identity.
 
 Next: Phase 4, prompt-lookup speculation.
 
@@ -59,6 +60,7 @@ Why: in Phase 2b's overnight run, display-on runs were 2.3% slower at 32K, and b
 | 2a | Deterministic kernels, contract v2, fast exact mode | Done | 2026-12-12 |
 | 2b | Serving foundation (KV growth, masks, zero allocation) | Done | 2026-12-13 |
 | 3 | Decode speed (closed at tier 2: 81.56 / 46.23 tok/s) | Done | 2026-12-15 |
+| 5x | The shared tokenizer, Burr (released in 0.4.0) | Done | 2026-12-16 |
 | 4 | Prompt-lookup speculation (with shared-read attention and a GPU-resident verify loop) | Planned | ~2026-12-21 |
 | — | Load time (a parallel repack, then a repacked-weight cache; alongside Phase 4) | Planned | ~2026-12-19 |
 | 5 | General Llama-family loading from GGUF | Planned | ~2026-12-23 |
