@@ -16,34 +16,30 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 ## Roadmap and status
 
-**Where we are (2026-12-13):** Phases 2a and 2b are done.
+**Where we are (2026-12-15):** Phases 2a, 2b and 3 are done.
 - **2a, the deterministic foundation:** same-device determinism; batch invariance proven in the engine on every row of passes of up to 16 tokens at 4K and 32K; a fast exact mode for identical results across devices.
-- **2b, the serving foundation**, closed on its projected date, every piece bit-identical to 2a's captures in both modes:
-  - growable KV with admission and a typed refusal at the memory ceiling;
-  - logit masks and bias;
-  - a multi-row vocabulary head;
-  - seeds on fork;
-  - zero allocation per decode step.
-- **The 32K flip is explained:** it was a GPU clock state, moved by the display and by background load, not by the engine.
+- **2b, the serving foundation:** growable KV with admission and a typed refusal at the memory ceiling; logit masks and bias; a multi-row vocabulary head; seeds on fork; zero allocation per decode step.
+- **3, decode speed (0.3.0):** pipelined decode (the host prepares step n+1 while the GPU runs step n), fast kernel routes for single-token decode, the stacked q|k|v projection, decode pipelines created at load, and an observability slice (metrics, JFR events, a reproducibility receipt per request). Every change is bit-identical to 2a's frozen captures in both modes. Phase 3 closed at its tier 2 at both depths.
 
-Next: decode speed to MLX parity, starting with decode pipelining.
+Next: Phase 4, prompt-lookup speculation.
 
 | | Decode 4K / 32K | Prompt 4K / 32K |
 |---|---:|---:|
-| Now (defaults, M4 Max) | 65 / 41.7 tok/s | 723 / 467 tok/s |
-| Target (MLX parity) | ≥ 82 / 47.5 | 888 / 533 |
+| 0.3.0 (default mode, M4 Max) | 81.56 / 46.23 tok/s | 710 / 438 tok/s |
+| Next decode targets | 82 / 47.5 (tier 1); 84.61 / 48.66 (MLX-normalized parity) | Phase 7b (after Phase 7) |
 
-*Now: the 2b head (`main`), decode through `generate()`, medians of 5 runs, display off, on the measurement conditions below (2026-12-13). These are 0.2.0's speeds within 0.2 ms per token. 2b added no speed work. The 32K run-to-run flip (about 40 vs 42.4 tok/s) was a GPU clock state, not the engine. Running with the display on cost 2.3%, and background load moved single runs by −4% to +2%.*
+*0.3.0: the matched three-engine qualification of 2026-12-15 (below): one request per fresh process, a raw 4K or 32K prompt, 128 greedy tokens, decode straight after the prefill with no warm-up, display off, medians of 15 runs per engine. Fast exact mode decodes at 75.32 / 46.39 tok/s; its prompt processing is slower (263 / 132 tok/s), see the [release notes](docs/release-notes-0.3.0.md).*
 
-**Decode on a common basis.** % of floor = tok/s ÷ (498.7 GB/s ÷ bytes streamed per token: weights plus KV at the mean decode position). The target is 85% of our own floor, which normalizes for format.
+**Decode on a common basis.** % of floor = tok/s ÷ (498.7 GB/s ÷ bytes streamed per token: weights plus KV at the mean decode position).
 
 | Engine | Model file (SHA-256) | Format | Bytes / token 4K / 32K | Decode tok/s 4K / 32K | % of floor 4K / 32K |
 |---|---|---|---|---:|---:|
-| ExpressoInference 0.2.0, `generate()` | Llama 3.1 8B Instruct `667b0c19…` | Q4_K_M | 5.16 / 8.92 GB | 64.8 / 41.4 | 67.1% / 74.0% |
-| llama.cpp b12977 | Llama 3.1 8B Instruct `667b0c19…` | Q4_K_M | 5.16 / 8.92 GB | 78.4 / 47.3 | 81.2% / 84.6% |
-| MLX 0.32.5 | mlx-community Llama 3.1 8B Instruct 4-bit `08eff50f…` | MLX 4-bit (g64) | 4.77 / 8.53 GB | 88.9 / 49.8 | 85.0% / 85.1% |
+| ExpressoInference 0.3.0, default mode | Llama 3.1 8B Instruct `667b0c19…` | Q4_K_M | 5.16 / 8.92 GB | 81.56 / 46.23 | 84.4% / 82.7% |
+| ExpressoInference 0.3.0, fast exact | Llama 3.1 8B Instruct `667b0c19…` | Q4_K_M | 5.16 / 8.92 GB | 75.32 / 46.39 | 78.0% / 83.0% |
+| llama.cpp b12977 | Llama 3.1 8B Instruct `667b0c19…` | Q4_K_M | 5.16 / 8.92 GB | 81.20 / 42.71 | 84.1% / 76.4% |
+| MLX 0.32.5 | mlx-community Llama 3.1 8B Instruct 4-bit `08eff50f…` | MLX 4-bit (g64) | 4.77 / 8.53 GB | 91.62 / 50.92 | 87.6% / 87.0% |
 
-*MLX runs its own 4-bit format, which streams about 8.6% fewer bytes per token, so its raw tok/s isn't like for like with the Q4_K_M rows; % of floor is. llama.cpp and MLX are Phase 1's record (2026-12-09); ExpressoInference is the 2a gate campaign (2026-12-12).*
+*All four in one qualification (2026-12-15), interleaved by a recorded seed in the same timing windows, each engine's own decode figure, medians of 15 valid runs of 15. MLX runs its own 4-bit format, which streams about 8.6% fewer bytes per token, so its raw tok/s isn't like for like with the Q4_K_M rows; % of floor is. **Against llama.cpp:** parity at 4K (ratio 1.004). At 32K the median ratio is 1.082, but it reflects fewer slow-state runs of ours in this sample (4 of 15 against llama.cpp's 8 of 15; not a significant difference); within each GPU state llama.cpp is faster (ours ÷ llama.cpp 0.991 fast, 0.965 slow), so this is parity at 32K, not a lead. **Against MLX:** 3.1 points below MLX's % of floor at 4K and 4.3 at 32K. **Time to first token:** llama.cpp's figure is its prompt-evaluation time; ours is the time to the first token through `generate()`, about 75 ms more at 4K than our prompt pass alone, so compare prompt rates (710 / 438 tok/s ours, 832 / 413 llama.cpp, 903 / 529 MLX).*
 
 **Measurement conditions.** From 2026-12-13, every timing gate runs under the same conditions, including the MLX and llama.cpp runs:
 - the M4 Max on AC power, in High Power mode, under a wake assertion;
@@ -53,26 +49,30 @@ Next: decode speed to MLX parity, starting with decode pipelining.
 - background CPU, memory pressure and swap logged for every run;
 - the machine itself set up for benchmarking (since 2026-12-13): automatic App Store updates off; lock screen and wallpaper a still image, with no Aerial and no screen saver.
 
-Why: in Phase 2b's overnight run, display-on runs were 2.3% slower at 32K, and background load moved single runs between GPU states, from 4% slower to 2% faster.
+- **measurement protocol v2 (from 2026-12-15 19:10):** Time Machine automatic backups off, and a CPU-idle check before every timed process (no process above 20% of a core over 5 s and a 1-minute load average of at most 3.0, re-sampled for up to 180 s; otherwise the campaign stops). The 0.3.0 qualification ran under v1, with Finder using about one core and a Docker VM at about 30% CPU on the machine; the load was the same for all four engines, which ran interleaved.
+
+Why: in Phase 2b's overnight run, display-on runs were 2.3% slower at 32K, and background load moved single runs between GPU states, from 4% slower to 2% faster. Comparisons across sessions name the protocol version.
 
 | Phase | What | Status | Date |
 |---|---|---|---|
 | 1 | Baseline and benchmarks | Done | 2026-12-09 |
 | 2a | Deterministic kernels, contract v2, fast exact mode | Done | 2026-12-12 |
 | 2b | Serving foundation (KV growth, masks, zero allocation) | Done | 2026-12-13 |
-| 3 | Decode speed to MLX parity | Planned | ~2026-12-16 |
-| 4 | Prompt-lookup speculation (parallel with 3) | Planned | ~2026-12-16 |
-| — | Prompt processing to MLX parity | Planned | ~2026-12-19 |
-| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-21 |
-| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-24 |
-| 7 | Batching and serving | Planned | ~2026-12-28 |
-| 8 | Structured output | Planned | ~2026-12-31 |
-| 9 | Drafter speculation | Planned | ~2027-01-03 |
-| 10 | Mixture-of-experts models | Planned | ~2027-01-07 |
-| 11 | gpt-oss | Planned | ~2027-01-10 |
-| 12 | Hybrid linear-attention models | Planned | ~2027-01-14 |
+| 3 | Decode speed (closed at tier 2: 81.56 / 46.23 tok/s) | Done | 2026-12-15 |
+| 4 | Prompt-lookup speculation (with shared-read attention and a GPU-resident verify loop) | Planned | ~2026-12-21 |
+| — | Load time (a parallel repack, then a repacked-weight cache; alongside Phase 4) | Planned | ~2026-12-19 |
+| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-23 |
+| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-26 |
+| 7 | Batching and serving | Planned | ~2026-12-30 |
+| 7b | Prompt processing and time to first token | Planned | ~2027-01-02 |
+| 8 | Structured output | Planned | ~2027-01-05 |
+| 9 | Drafter speculation | Planned | ~2027-01-08 |
+| 10 | Mixture-of-experts models | Planned | ~2027-01-12 |
+| 11 | gpt-oss | Planned | ~2027-01-15 |
+| 12 | Hybrid linear-attention models | Planned | ~2027-01-19 |
+| 13 | Native compilation and deployment (GraalVM Native Image) | Planned | not yet scheduled |
 
-*Dates are projections from the pace so far, revised at each phase gate, not commitments. Last revised at 2a's close (2026-12-12). Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
+*Dates are projections from the pace so far, revised at each phase gate, not commitments. Last revised at Phase 3's close (2026-12-16). Phase 4's date assumes the shared-read multi-row attention kernel works on its first design (the Phase 3 shared-KV mappings did not). If it misses, the fallback is drafting off at long context, which needs a gate amendment; Phase 4 and everything after it would move. Phase 13 is scheduled after Phase 5's gate, from its feasibility spike. Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
 
 What the measurements found along the way, including the hypotheses they disproved, is in the [research log](docs/research-log.md).
 
@@ -98,15 +98,15 @@ The engine is built from scratch in Java: its own GPU runtime over Metal and Vul
 
 | Artifact | Coordinate |
 |---|---|
-| Engine | `org.dynamisengine:expresso-inference:0.2.0` (GitHub release [`v0.2.0`](https://github.com/ljramones/ExpressoInference/releases/tag/v0.2.0); [release notes](docs/release-notes-0.2.0.md); 0.1.0: [notes](docs/release-notes-0.1.0.md)) |
+| Engine | `org.dynamisengine:expresso-inference:0.3.0` (GitHub release [`v0.3.0`](https://github.com/ljramones/ExpressoInference/releases/tag/v0.3.0); [release notes](docs/release-notes-0.3.0.md); 0.2.0: [notes](docs/release-notes-0.2.0.md); 0.1.0: [notes](docs/release-notes-0.1.0.md)) |
 | JPMS automatic module | `org.dynamisengine.expresso.inference` |
 | Java package | `org.dynamisengine.nn.inference.llama31metal` (unchanged from NNJava) |
 
-A consumer declares only the engine. Maven resolves the runtime transitively. Install the runtime bundles first (as `.github/scripts/install-bundles.sh` does), then the engine's bundle from the GitHub release: `sh install.sh` inside `expresso-inference-0.2.0-maven.zip`, after checking its SHA-256 against the release's `SHA256SUMS`.
+A consumer declares only the engine. Maven resolves the runtime transitively. Install the runtime bundles first (as `.github/scripts/install-bundles.sh` does), then the engine's bundle from the GitHub release: `sh install.sh` inside `expresso-inference-0.3.0-maven.zip`, after checking its SHA-256 against the release's `SHA256SUMS`.
 
 | Runtime dependency | Version | Source |
 |---|---|---|
-| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | `0.2.0` | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.2.0` (LLM kernels shared with NNJava) |
+| `org.dynamisengine:dynamis-ml-kernels-gpu`, `dynamis-ml-kernels-cpu` | `0.2.1` | [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels) GitHub release `v0.2.1` (LLM kernels shared with NNJava) |
 | `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | `2.1.0` | DynamisGPU GitHub release `v2.1.0`; qualification in [docs/runtime.md](docs/runtime.md) |
 | `org.dynamisengine:vectrix-core` | `5.0.0` | Vectrix GitHub release `v5.0.0` |
 
@@ -114,7 +114,7 @@ A consumer declares only the engine. Maven resolves the runtime transitively. In
 <dependency>
   <groupId>org.dynamisengine</groupId>
   <artifactId>expresso-inference</artifactId>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
 </dependency>
 ```
 
@@ -145,7 +145,7 @@ After packaging, the public text example runs from this directory:
 
 ```sh
 mvn package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.outputFile=target/runtime-cp.txt
-EXPRESSO_CP="target/expresso-inference-0.2.0.jar:$(cat target/runtime-cp.txt)"
+EXPRESSO_CP="target/expresso-inference-0.3.0.jar:$(cat target/runtime-cp.txt)"
 java --enable-native-access=ALL-UNNAMED -cp "$EXPRESSO_CP" examples/Generate.java "$GGUF" "The largest planet is"
 ```
 
@@ -182,7 +182,7 @@ Invalid IDs, context capacity overflow and invalid output offsets are rejected b
 - `session.generate(promptIds, maxNewTokens, temperature, seed, extraStops...)` samples on the host from complete FP32 logits. Temperature zero selects greedy decoding. The three native EOG IDs (end-of-text 128001, end-of-message 128008 and end-of-turn 128009) and explicit stop IDs end generation. The returned continuation and session position include the stop. The full requested prompt and token budget must fit the capacity.
 - `LlamaModel.Sampler` maintains deterministic sampling state for token-by-token application loops, including continuation from already computed prefix logits.
 - `model.tokenizer()` lazily loads checkpoint vocabulary and merges. Supply a caller-selected chat template if the application needs one.
-- `model.loadTimes()` reports GGUF open and validation, matrix repacking, range checks, buffer upload including its wait, and total ready time. Some initialization, including pipeline compilation, is lazy; time the first token separately.
+- `model.loadTimes()` reports GGUF open and validation, matrix repacking, range checks, buffer upload including its wait, and total ready time. Since 0.3.0 every decode pipeline is created at load (`-Dexpresso.eagerPipelines=false` restores lazy creation). A warm load of the 8B Q4_K_M model takes about 15.4 s on an M4 Max, most of it the single-threaded repack of the GGUF weights; `matrixRepackNs` counts the per-weight repack only.
 
 For a single-token append, the model batches its 64 checked query and key rotations in one submission. Each rotation writes an independent aligned error report. Completion surfaces the first failing operation in encoding order.
 
@@ -200,7 +200,9 @@ The first baseline, recorded on an M4 Max on 2026-12-09, is in [bench/results/20
 
 ## Observability
 
-`LlamaModel.lastStep()` reports the most recent step's rows, wall time and GPU time (from the device's timestamps), and, while `profileDispatches(true)` is on, each dispatch's GPU time. `kvUsage()` reports the shared KV pool's pages in use and its high-water mark. `Session.lastGeneration()` reports the last `generate` call's time to first token and inter-token gaps. None of them changes a result.
+`LlamaModel.lastStep()` reports the most recent step's rows, wall time and GPU time (from the device's timestamps), and, while `profileDispatches(true)` is on, each dispatch's GPU time. `kvUsage()` reports the shared KV pool's pages in use and its high-water mark. `Session.lastGeneration()` reports the last `generate` call's time to first token, inter-token gaps and per-step GPU time. None of them changes a result.
+
+Since 0.3.0, metrics are off by default and switch on with `-Dexpresso.metrics=true` or `model.collectMetrics(true)` between requests: `model.metrics()` returns running totals (prefill and decode time, bytes read and the fraction of the memory floor reached, slow steps, KV pages, admissions and refusals) and the last step, `Session.lastRequest()` the last request's figures, and five JFR events (`org.dynamisengine.expresso.Prefill`, `DecodeStep`, `Sampler`, `KvGrowth`, `Admission`) are recorded while a JFR recording enables them. `Session.lastReceipt()` returns a reproducibility receipt for the last request: engine and contract versions, numeric mode, sampling settings, execution settings and a digest of the prompt. Metrics read only values the host already holds after each step; with metrics on, the four frozen captures are byte-identical and the overhead is +0.069% of a 4K step.
 
 ## Hardware comparison through the packaged API
 

@@ -20,7 +20,7 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Phase 3·O, CPU only: the receipt's identities. The shader manifest digest equals split-work/tools/shader_manifest.py's
+ * Phase 3·O, CPU only: the receipt's identities. The shader manifest digest equals the bits gates' manifest tool's
  * (the bits gates' manifest) on a fixture whose digest that tool computed; versions come from the class path's jars and
  * the engine's filtered resource; the model digest is the file's SHA-256; the tokenizer digest covers the tokenizer's
  * metadata entries and not the chat template.

@@ -36,7 +36,7 @@ final class Identity {
     static final String CONTRACT = "v2";
     /** System-property prefixes that select kernels or routes: the engine's, the kernel library's and the runtime's. */
     static final List<String> FLAG_PREFIXES = List.of("expresso.", "dynamismlkernels.", "dynamisgpu.");
-    /** Shader resources, as {@code split-work/tools/shader_manifest.py} hashes them (the bits gates' manifest). */
+    /** Shader resources: the jar entries the shader manifest hashes (.metal, .spv, .properties), as the bits gates do. */
     private static final List<String> SHADER_SUFFIXES = List.of(".metal", ".spv", ".properties");
     static final String UNKNOWN = "unknown";
 

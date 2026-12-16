@@ -29,8 +29,6 @@ jobs:
             m2-central-${{ runner.os }}-
       - name: Install the verified runtime bundles
         run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
-      - name: Build DynamisMLKernels at the pinned commit (Phase 2b; Java only, shader manifest = 0.2.0's)
-        run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-pinned-kernels.sh
       - name: Verify
         run: mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" clean verify
 
@@ -58,8 +56,6 @@ jobs:
           if [ -z "$FIXTURES" ] || [ ! -d "$FIXTURES" ]; then echo "::error::EXPRESSO_FIXTURES is unset or not a directory: '$FIXTURES'"; exit 1; fi
       - name: Install the verified runtime bundles
         run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-bundles.sh
-      - name: Build DynamisMLKernels at the pinned commit (Phase 2b; Java only, shader manifest = 0.2.0's)
-        run: MAVEN_REPOSITORY="$RUNNER_TEMP/m2" bash .github/scripts/install-pinned-kernels.sh
       - name: Tests including the real-checkpoint hardware test
         run: |
           python3 scripts/with-benchmark-lock.py -- mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" \
