@@ -4,9 +4,9 @@ The Llama 3.1 GGUF Metal engine left the NNJava repository. Its classes and publ
 
 | Item | Before (NNJava `nnjava-gguf-metal`) | After (ExpressoInference) |
 |---|---|---|
-| Maven coordinate | `org.dynamisengine:nnjava-gguf-metal:0.1.0-SNAPSHOT` | `org.dynamisengine:expresso-inference:0.1.0-SNAPSHOT` |
+| Maven coordinate | `org.dynamisengine:nnjava-gguf-metal:0.1.0-SNAPSHOT` | `org.dynamisengine:expresso-inference:0.1.0` |
 | Source location | `NNJava/nnjava-gguf-metal/` | repository root |
-| JAR file | `nnjava-gguf-metal-0.1.0-SNAPSHOT.jar` | `expresso-inference-0.1.0-SNAPSHOT.jar` |
+| JAR file | `nnjava-gguf-metal-0.1.0-SNAPSHOT.jar` | `expresso-inference-0.1.0.jar` |
 | Automatic module name | `org.dynamisengine.nn.gguf.metal` | `org.dynamisengine.expresso.inference` |
 | Java package and imports | `org.dynamisengine.nn.inference.llama31metal` | unchanged |
 | Entry points | `LlamaModel.open(...)`, `Session`, `Sampler`, `LlamaTokenizer` | unchanged |
