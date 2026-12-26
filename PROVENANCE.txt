@@ -1,0 +1,2 @@
+Campaign 5 arm A. Engine: ExpressoInference main 7024017 (expresso-inference-0.1.0-SNAPSHOT.jar, scripts/ from that commit).
+Runtime: target/runtime-cp.txt (Vectrix 5.0.0, DynamisGPU 2.0.0, DynamisMLKernels 0.1.0 bundles).

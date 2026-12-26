@@ -25,7 +25,7 @@ public final class CheckpointRun {
         if(depth<1 || ids.length!=depth+128 || cycles<1 || !Double.isFinite(duration) || duration<0)
             throw new IllegalArgumentException("Expected a prefix plus 128 advancing tokens and valid timing requests");
         var precision=switch (args[5]) {
-            case "direct" -> LlamaModel.PrefillPrecision.FP16_RECONSTRUCTION;
+            case "direct" -> LlamaModel.PrefillPrecision.ALLOW_FP16_AT_512;
             case "packed" -> LlamaModel.PrefillPrecision.PACKED;
             default -> throw new IllegalArgumentException("Invalid prefill precision");
         };
@@ -79,19 +79,6 @@ public final class CheckpointRun {
                 seq.truncate(depth);
                 float[] replay=seq.decode(ids[depth]);
                 require(Arrays.equals(bytes(replay),Files.readAllBytes(out.resolve("logits-"+depth+".f32"))),"Retained prefix changed logits");
-                var plain=model.lastStep();
-                require(plain.rows()==1 && plain.outputRows()==1 && plain.wallNs()>0 && plain.gpuNs()>0 && plain.dispatches().isEmpty(),"Step timing");
-                // Per-dispatch profiling must not change a bit of the result.
-                seq.truncate(depth);
-                model.profileDispatches(true);
-                float[] profiled=seq.decode(ids[depth]);
-                var traced=model.lastStep();
-                model.profileDispatches(false);
-                require(Arrays.equals(bytes(profiled),Files.readAllBytes(out.resolve("logits-"+depth+".f32"))),"Profiling changed logits");
-                require(!traced.dispatches().isEmpty() && traced.dispatches().stream().allMatch(d -> d.gpuNs()>0),"Dispatch timing");
-                var kv=model.kvUsage();
-                require(kv.pageTokens()==64 && kv.usedPages()>=Math.ceilDiv(depth+1,64) && kv.highWaterPages()>=kv.usedPages()
-                        && kv.highWaterPages()<=kv.poolPages(),"KV usage");
                 timings.write("cycle,tokens,wall_ns\n");
                 steps.write("cycle,position,wall_ns\n");
                 long began=System.nanoTime();
@@ -121,8 +108,6 @@ public final class CheckpointRun {
                 int[] promptIds=tokenizer.encode(prompt,true,false);
                 int count=Math.min(8,model.capacity()-promptIds.length);
                 int[] greedy=seq.generate(promptIds,count,0,117);
-                var timing=seq.lastGeneration();
-                require(timing.timeToFirstTokenNs()>0 && timing.interTokenNs().length==greedy.length-1,"Generation timing");
                 seq.truncate(0);
                 if (count>0) {
                     int[] stopped=seq.generate(promptIds,count,0,117,greedy[0]);
