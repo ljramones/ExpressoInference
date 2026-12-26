@@ -36,7 +36,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 |---|---|---|---:|---|
 | 1 | 2026-12-08 | 2026-12-09 | 2 | Campaign 1 (2026-12-08/09) failed the two timing criteria, and the harness was fixed (PR #4). Campaign 2 (2026-12-09) passed everything except the 32K timing criteria, which the maintainer moved to Phase 2b. |
 | R | 2026-12-09 | 2026-12-09 | 3 | NNJava `v0.1.0` (`c9aa0b1`), ExpressoInference `v0.1.0` (`32f9a09`) and NNJavaBridge `v0.1.0` (`a351605`) published. Every bundle was reproducible and leak-scanned, and every download verified. NNJava took 3 attempts: build-info wasn't reproducible and the verifier missed a module, then a scratch path was found. The bridge took 2 (bundle README title). Along the way: the DynamisGPU rename fixes, the home-path guard in all six repos, and the bounds derived from the spread across orders. |
-| 2a | 2026-12-09 | — | — | GO from the maintainer 2026-12-09. Design rules added at the start: the per-operation admission thresholds and a partition count set by key count. W1 (the C2.1 GEMV order) done 2026-12-09: DynamisMLKernels #7, `phase2a/w1-report.md`; 4K decode 0.5–1.3% below 0.1.x. |
+| 2a | 2026-12-09 | 2026-12-12 | 1 | GO from the maintainer 2026-12-09. Design rules added at the start: the per-operation admission thresholds and a partition count set by key count. W1 (the C2.1 GEMV order) done 2026-12-09: DynamisMLKernels #7, `phase2a/w1-report.md`; 4K decode 0.5–1.3% below 0.1.x. Released DynamisMLKernels `v0.2.0` and ExpressoInference `v0.2.0`; the contract v2 captures frozen in both modes. Gate passed 2026-12-12 on the published 0.2.0: decode 1.059× (4K) and 1.073× (32K) PR #5, 32K prompt 466.8 tok/s. |
 | 2b | — | — | — | |
 | 3 | — | — | — | |
 | 4 | — | — | — | |
@@ -145,6 +145,16 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 - **Size (relative):** S.
 
 ### Phase 2a: Determinism foundation (the window for changing summation order)
+
+- **Status: closed 2026-12-12 (the maintainer).**
+  - **Record:** ExpressoInference `v0.2.0` (`fe41aef`) on DynamisMLKernels `v0.2.0` and DynamisGPU 2.1.0, as published; the frozen captures `4k-engine-v2`, `32k-engine-v2` and their fast exact twins.
+  - **Passed:**
+    - decode no slower than PR #5 on the 32K protocol: median pair ratios 1.0591 (4K) and 1.0734 (32K), 5 ABBA pairs each, ±1.6%;
+    - prompt bars: 722.7 tok/s at 4K, 466.8 tok/s at 32K (time to first token 70.2 s);
+    - batch invariance on every row of passes of 1–16 rows from 1–8 sessions, at 4K and 32K prefixes, in both modes (a 17-row control differs);
+    - the llama.cpp gates and tokenizer parity, byte-identical captures in both modes;
+    - NNJava's tiers on the released bundles: throughput and FP32 KV, and the exact tier bit-identical to its CPU twin on Metal, MoltenVK and lavapipe.
+  - **Moved to Phase 2b:** the cause of the 32K two-state flip. It did not appear in the gate campaign (every 32K run in one state), so the campaign neither confirms nor rules out the power-state hypothesis it logged.
 
 - **Goal:**
   - make every reduction order that existing models keep: batch invariance for 1–16 rows, one m ≤ 16 GEMV order, the decode and prefill attention kernels, and the sampler's draw;
