@@ -1,0 +1,2 @@
+Campaign 6 arm B. Engine: ExpressoInference main 7024017. Runtime: Vectrix 5.0.0, DynamisGPU 2.0.0, and DynamisMLKernels 0.1.0
+rebuilt with one change: PrimitiveRoute's M4 Max profile uses AttentionStaging(forward=true) (staged flash attention forward, as 1.17.1 did) instead of false.
