@@ -6,7 +6,7 @@
 | `org.dynamisengine:dynamis-gpu-api`, `dynamis-gpu-metal` | 2.0.0 | DynamisGPU GitHub release `v2.0.0` (bundle SHA-256 `d067e34a94709a59…`) |
 | `org.dynamisengine:vectrix-core` | 5.0.0 | Vectrix GitHub release `v5.0.0` (bundle SHA-256 `b68f1539d3c6d378…`) |
 
-ExpressoInference owns the model graph, GGUF reader, tokenizer, session and sampling orchestration. DynamisMLKernels owns the LLM kernels and shaders (quantized GEMM, paged FP16 attention and KV cache, RoPE, norms, sampling); NNJava uses the same kernels and neither product depends on the other. DynamisGPU owns device access, general kernels and the native Metal bridge.
+ExpressoInference owns the model graph, GGUF reader, the tokenizer's GGUF validation and adapter (since 0.4.0 the tokenizer itself is [Burr](https://github.com/ljramones/Burr)'s), session and sampling orchestration. DynamisMLKernels owns the LLM kernels and shaders (quantized GEMM, paged FP16 attention and KV cache, RoPE, norms, sampling); NNJava uses the same kernels and neither product depends on the other. DynamisGPU owns device access, general kernels and the native Metal bridge.
 
 ## DynamisGPU 2.0 qualification
 

@@ -15,6 +15,10 @@ import java.util.TreeMap;
  *       DynamisGPU version;</li>
  *   <li>the model and tokenizer digests. The chat-template digest is null: the engine applies no template before Phase
  *       5b-2;</li>
+ *   <li>Phase 5x: the tokenizer library (Burr) actually loaded, and its definition identity: the schema and the SHA-256 of
+ *       the effective definition. {@code tokenizerDigest} keeps its 0.3.0 meaning (the raw GGUF {@code tokenizer.*}
+ *       metadata in file order, without the chat template); the definition digest is Burr's and does not depend on
+ *       metadata order, so the two never compare;</li>
  *   <li>the effective sampling settings after defaults (what the device sampler was given), the extra stop tokens and the
  *       logit bias's digest;</li>
  *   <li>execution details: capacity, the prefill pass size, the session's prefill precision, pipelining, the engine's
@@ -28,7 +32,8 @@ import java.util.TreeMap;
  */
 public record Receipt(String engineVersion, String contractVersion, LlamaModel.NumericMode numericMode,
                       String kernelLibraryVersion, String shaderManifestDigest, String gpuRuntimeVersion,
-                      String modelDigest, String tokenizerDigest, String chatTemplateDigest,
+                      String modelDigest, String tokenizerDigest, String tokenizerLibraryVersion,
+                      String tokenizerDefinitionSchema, String tokenizerDefinitionDigest, String chatTemplateDigest,
                       Sampling sampling, Execution execution, Request request) {
     public Receipt {
         Objects.requireNonNull(numericMode);
@@ -93,6 +98,9 @@ public record Receipt(String engineVersion, String contractVersion, LlamaModel.N
         m.put("gpu.runtime.version", gpuRuntimeVersion);
         m.put("model.sha256", modelDigest);
         m.put("tokenizer.sha256", tokenizerDigest);
+        m.put("tokenizer.library.version", tokenizerLibraryVersion);
+        m.put("tokenizer.definition.schema", tokenizerDefinitionSchema);
+        m.put("tokenizer.definition.sha256", tokenizerDefinitionDigest);
         m.put("chatTemplate.sha256", chatTemplateDigest);
         m.put("sampling.requestedTemperature", sampling.requestedTemperature());
         m.put("sampling.requestedSeed", sampling.requestedSeed());
