@@ -24,7 +24,8 @@ EI can release independently. For integrated B4/S6 qualification, pin one EI bun
 | 3·O | Observability: a Phase 3 slice after its gate work, off the critical path; Phase 7 extends it (added 2026-12-13) | 2b | S |
 | 4 | Speculative I: prompt-lookup drafter | 2b | M |
 | 5 | General llama (with 5b-2, chat rendering for Barista) | 1, 2b, 3 | L |
-| 5b-1 | Engine API for Barista, current Llama model: incremental output, cancellation, finish reason and receipt, inspection, release, capabilities (2026-12-14; the server is Barista's B3) | 3, 4; 2b's admission and sampler; 3·O's receipt; 3's sampler fix | S |
+| 5x | Shared tokenizer adapter and qualification for the current Llama model | Published Burr T3 artifact, pinned identity and engine gates A–E | S |
+| 5b-1 | Engine API for Barista, current Llama model: incremental output, cancellation, finish reason and receipt, inspection, release, capabilities (2026-12-14; the server is Barista's B3) | 3, 4, qualified 5x; 2b's admission and sampler; 3·O's receipt; 3's sampler fix | S |
 | 5b-2 | Chat rendering and exact prompt length for Barista (with Phase 5) | 5 | S (within 5) |
 | 6 | Families: Qwen3 dense, Gemma 3 | 5 | M–L |
 | 7 | Batched decode across sessions, within the invariance width | 2b, 4, 5, 5b-1 | M |
@@ -481,6 +482,22 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
   - **Java heap:** 70B repack memory.
 - **Size (relative):** L.
 
+### Phase 5x shared tokenizer
+
+The December 16 design assigns tokenization to Burr (now BurrToken) and the model-facing adapter to EI. Phase 5b-1 requires both the finished Phase 4 path and qualified 5x. Phase 5b-2 remains EI's responsibility for template selection, rendering and exact prompt length. Barista streams only committed tokens and consumes the engine's receipts. The server and the chat renderer have separate gates.
+
+The candidate preserves the public encode/decode methods. EI checks the GGUF, prepares the prompt, verifies the pinned library version and definition, then passes the checked IDs to prefill. Record the historical GGUF tokenizer digest (metadata in file order, excluding the chat template) separately from the library version, definition schema and definition digest. Receipt compatibility also depends on the model and numerical mode. Incremental encoding and canonical boundaries belong to the tokenizer library. EI qualifies their effect on prefix reuse. [Tokenizer handoff at Burr T3](https://github.com/ljramones/Burr/blob/v0.1.0/docs/roadmap/EI-5x-handoff.md)
+
+| Gate | Recorded evidence and remaining release decision |
+|---|---|
+| A · IDs at prefill | An independent run against released EI 0.3.0 reconstructed the source text with BOS 128000. All 4,224 and 32,896 IDs matched the frozen ledgers, including the 128-token continuations. A planted mismatch at 32,767 was found. GGUF tokenizer SHA-256 was `e7d3803fd25fa8be6864f6407213a6769df77c3811dca9731b57ee2efb0104e5`. |
+| B · Independent oracle | The adapter was checked against llama.cpp (2,660 encodes, 5,320 decodes) and the Burr conformance suite. A separate differential fuzz comparison to 0.3.0 recorded zero differences in 2,682,288 comparisons. |
+| C · Frozen captures | On staged Burr 0.1.0 bytes and the candidate engine, all 28 files matched across the four 4K/32K × default/fast-exact captures. Release acceptance requires the actual packaged engine to pass on verified published bytes. That receipt is outstanding in the release record. |
+| D · Identity | The candidate checks the loaded version and definition before execution. Historical schema `burr.llama31-bpe.v1` and definition digest beginning `18dce9a1` identify the library representation. |
+| E · Refusal and timing | Wrong-ID tests stopped before model open, prefill or execution. The closeout conditions also require a separately approved CPU timing method and recorded protocol-v2 timing. A method draft is available. No release-build timing receipt was located. |
+
+Local release candidate `80cd27f01c7a` specifies Burr 0.1.0, DynamisMLKernels 0.2.1 and DynamisGPU 2.1.0. The maintainer's approval was conditional on artifact equality, release-build capture and refusal checks, and timing. The published EI release at this review is 0.3.0. The four ordinary captures and contract v2 continue to define the exact-mode reference. [0.3.0 release](https://github.com/ljramones/ExpressoInference/releases/tag/v0.3.0)
+
 ### Phase 5b-1: Engine API for Barista, current Llama model (2026-12-14; replaces the minimal server)
 
 - **Ownership (the maintainer, 2026-12-14):**
@@ -491,6 +508,7 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 - **Goal:** the capabilities Barista needs, for the current Llama model, without changing a bit.
 - **Depends on:**
   - 3 and 4 (pipelined decode and the speculative path in their final form);
+  - qualified 5x (shared tokenizer identity and its release-specific checks);
   - 2b (admission with typed refusals: `admit(int)` and typed page refusal, released publicly here; the device sampler, C2.7);
   - Phase 3's observability slice (the base of the receipt) and its sampler fix (a slot is reused only after DynamisGPU retires its submission).
 - **In** (the numbers refer to Barista's requirements):
