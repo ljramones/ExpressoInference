@@ -254,6 +254,8 @@ final class MetalGraph implements AutoCloseable {
         }
         var result = new float[outputs.length][];
         try (var e = device.encoder()) {
+            boolean profiled = count == 1 && Boolean.getBoolean("expresso.profile");
+            if (profiled) e.profile();
             try (var dst = x0.slice(0, input.capacity()); var p = positions.slice(0, pos.capacity())) {
                 e.upload(dst, input.array()).upload(p, pos.array());
             }
@@ -270,6 +272,7 @@ final class MetalGraph implements AutoCloseable {
             }
             try (var submission = device.queue().submit(e)) {
                 await(submission);
+                if (profiled) DispatchProfile.add(submission);
                 for (int j=0; j<reads.length; j++) {
                     result[j] = new float[VOCAB];
                     ByteBuffer.wrap(reads[j].bytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(result[j]);
