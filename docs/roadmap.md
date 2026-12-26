@@ -878,6 +878,37 @@ Ideas with a trigger, not yet in a phase. Each names what would make it worth sc
 | **Persistent decode megakernel:** one long-running kernel executes the decode step's instructions in place of one launch per operation (Hazy Research's "No Bubbles" reaches ~78% of H100 bandwidth on Llama-3.2-1B). Not Phase 3. | A host or launch gap left after Phase 3's pipelining and fusions; or small models in Phase 6, where per-launch overhead dominates. | Prove a forward-progress guarantee for spinning threadgroups on Metal and Vulkan (cross-threadgroup counters with ordered visibility) before any kernel work. | Counters gate only when an instruction starts; each instruction's reduction order stays fixed by the contract. | "No Bubbles" (Hazy Research, 2025-05-27); HazyResearch/Megakernels (Sources). |
 | **SealKV for the quantized KV cache:** K4V4 at 4.41 bits per value; the 32K floor would rise from about 56 to about 85 tok/s. The lead reference for the long-context track (after Phase 7), alongside the simpler K8/V4 plan. | The long-context track opens (after Phase 7, or earlier if Phase 5's gate moves it). | Measure on Apple, against plain K8/V4 or INT4: the encode cost per sealed 16-token block, and the reconstruction cost inside C2.4's inner loop. | If adopted: an opt-in mode with its own captures and KL gate, a fixed rotation seed, deterministic encoding, sealing by position only. | SealKV (Sources); details under "Long context: quantized KV cache". |
 
+### Dynamic tokenization (optional model capability)
+
+NNJava coordinates the proposal in `ljramones/NNJava`, `docs/roadmap.md`, under **Dynamic tokenization**.
+The existing streaming, chat, speculation and prefix-cache milestones proceed independently. Phase 5b-1
+still requires Phase 4 and qualified 5x. EI owns chat rendering in 5b-2.
+
+- **DT0–DT6, design review.** EI can review embedding inputs, numerical rules, rotary position support
+  and the export contract while NNJava evaluates the training hypothesis. NNJava owns the DT6 model,
+  composer, manifest and reference cases. EI can load them independently of the trainer. A packaging
+  bridge is optional.
+- **DT7, first required EI execution.** Validate the DT6 bundle and invoke a pinned, compatible BurrToken
+  runtime planner on the prompt. Run the exported composer, keep dense KV slots separate from rotary
+  positions and generate ordinary token IDs. Check plans, positions, vectors and logits against NNJava’s
+  references. Verify request isolation and replay. Record the model, composer, tokenizer, plan, budget,
+  position convention, numerical mode, backend and sampler settings in the receipt.
+  Preserve all four frozen captures (4K and 32K, default and fast exact). Compare the embedding-input
+  path at K = 0 with ordinary lookup on the same checkpoint. Qualify nonzero budgets and each numerical
+  mode separately with their own captures.
+- **DT8, system value and adoption.** After DT7, EI leads matched end-to-end evaluation with both partners.
+  Compare K = 0 and enabled on the same checkpoint, then compare the candidate and the ordinary model at
+  matched quality. Measure time to first token, total latency and memory, including planning and composition.
+  Projected speedups do not count toward acceptance. Decide adoption separately for each supported
+  configuration and retain a tested ordinary model and runtime for rollback. Reject an incompatible bundle.
+  Ordinary fallback requires a valid manifest declaring that mode and the caller’s permission.
+  For supported distribution, BurrToken publishes and verifies the planner, both consumers pin it,
+  NNJava rechecks its export and EI qualifies the exact distribution candidate. Make the qualified
+  runtime available before advertising model support.
+- **DT9, optional growing sessions.** After DT8 technical evidence, BurrToken T6 identifies stable
+  boundaries. EI Phase 7 can reuse KV only after checking the model, policy, vectors, positions and
+  segment history. Qualify append, edits, rollback and isolation separately. NNJava owns any retraining.
+
 ## Sources (design references; added 2026-12-13)
 
 External work the roadmap draws on. Design references only, unless marked otherwise: no code is taken without a provenance entry.
