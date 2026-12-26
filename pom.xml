@@ -4,7 +4,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>org.dynamisengine</groupId>
     <artifactId>expresso-inference</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.1.0</version>
     <name>ExpressoInference</name>
     <description>Standalone Java inference engine for the Llama 3.1 8B Instruct Q4_K_M GGUF on Apple Metal</description>
     <url>https://github.com/ljramones/ExpressoInference</url>
@@ -26,7 +26,7 @@
         <!-- DynamisGPU 2.0 runtime; the LLM kernels come from DynamisMLKernels. See docs/runtime.md. -->
         <dynamisgpu.version>2.0.0</dynamisgpu.version>
         <dynamismlkernels.version>0.1.1</dynamismlkernels.version>
-        <project.build.outputTimestamp>2026-12-08T00:00:00Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2026-12-09T00:00:00Z</project.build.outputTimestamp>
     </properties>
     <dependencies>
         <dependency><groupId>org.dynamisengine</groupId><artifactId>dynamis-gpu-api</artifactId><version>${dynamisgpu.version}</version></dependency>
