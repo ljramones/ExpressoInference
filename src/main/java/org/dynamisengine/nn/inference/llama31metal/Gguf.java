@@ -168,6 +168,39 @@ final class Gguf implements AutoCloseable {
         return rows(tensor, 0, tensor.rows());
     }
 
+    /**
+     * Phase 3 prototype: the tensors' GGML rows stacked into one matrix (same type and width), packed once, so a single
+     * GEMV computes all of their rows. GGML stores rows contiguously; the packed layout separates quants and parameters,
+     * so stacking happens on the raw rows, never on packed bytes.
+     */
+    GgufBlocks.Packed stacked(String... names) {
+        var first = tensor(names[0]);
+        var type = GgufBlocks.Type.of(first.typeId());
+        long rowBytes = GgufBlocks.bytes(type, 1, first.cols());
+        int rows = 0;
+        for (String name : names) {
+            var t = tensor(name);
+            if (t.typeId() != first.typeId() || t.cols() != first.cols()) throw new IllegalArgumentException("Cannot stack " + name);
+            rows += t.rows();
+        }
+        byte[] out = new byte[Math.toIntExact(rows * rowBytes)];
+        int at = 0;
+        for (String name : names) {
+            var t = tensor(name);
+            byte[] part = data.asSlice(t.offset(), t.rows() * rowBytes).toArray(ValueLayout.JAVA_BYTE);
+            System.arraycopy(part, 0, out, at, part.length);
+            at += part.length;
+        }
+        return GgufBlocks.fromGgml(type, out, 0, rows, first.cols());
+    }
+
+    /** Whether the tensors share a GGML type (they can be {@link #stacked}). */
+    boolean sameType(String... names) {
+        int type = tensor(names[0]).typeId();
+        for (String name : names) if (tensor(name).typeId() != type) return false;
+        return true;
+    }
+
     GgufBlocks.Packed rows(Tensor tensor, int first, int count) {
         if (first < 0 || count < 1 || count > tensor.rows() - first) {
             throw new IllegalArgumentException("Invalid row range for " + tensor.name());
