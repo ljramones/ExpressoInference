@@ -2,6 +2,222 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
+### 2026-12-14: Capping the threadgroups each core holds makes the fused up+gate GEMV 3.57% faster, bit-identical, because the groups in flight span a narrower address range (design rationale; corrects the 525.7 GB/s entry below)
+- Evidence: Phase 3 item C. The fused up+gate kernel (2 × 14,336 × 4,096 Q4_K) was tried against the 525.7 GB/s read
+  pattern. Timing used command-buffer timestamps, unprofiled, cold buffers, with the display off.
+  - **What makes the read pattern fast.** A read harness over 128 MiB cold buffers, 30 interleaved rounds:
+    - **Bytes per thread decide, not bytes per group.** At 1.6 sixteen-byte loads per thread, blocks of 1.6, 6.4 and
+      25.6 KB per group all read 523–527 GB/s. At 6.4 loads per thread the rate is 510.8; at 25.6, 499.6.
+    - **The 525.7 pattern itself issues ~1.6 loads per thread.** Its 4-deep unrolled loop never runs.
+    - **The address span in flight matters; the order inside it doesn't.**
+      - Reversing the group order, or shuffling it inside 416 KB windows, costs nothing (526.0, 525.7).
+      - Shuffling inside 6.6 MB windows costs 7% (490.4).
+      - Placing consecutive groups ~4 MB apart costs 10% (472.0).
+    - **Second-order effects:**
+      - 1–8 concurrent streams per group cost under 1%.
+      - Each dispatch costs ~3 µs beyond its bytes, which is 2.3% of one 66 MB up+gate call.
+      - Below ~0.4 loads per thread, thread launch limits the rate (378–381 GB/s).
+    - **Window E's 500 GB/s over 4 GiB came from its 210 KB blocks, not from the single dispatch.** With 6.4 KB blocks,
+      the same 4 GiB dispatch reaches 529.7.
+    - **The same ordering held in a declared timing window (18:00):**
+      - 6.4 KB blocks 520.7;
+      - shuffled within 6.6 MB, 489.0;
+      - groups 4 MB apart, 470.9.
+  - **The cap curve, same harness, same window:**
+    - The shipped kernel (8 outputs per 256-thread group, group-memory tree) reads at 490.2 GB/s.
+    - One output per 32-thread group, with its tree in a group-memory array larger than it needs, caps the groups each
+      core holds. The rate by array size:
+      - 1,024–2,048 B: 495.4–497.4 GB/s;
+      - 3,072–4,096 B: 506.9–508.9;
+      - 5,120 B: 504.2;
+      - 6,144, 8,192 and 16,384 B: 490.0, 453.1 and 305.2.
+    - Without the array (a shuffle tree), the same mapping reads 495.3.
+    - Two outputs per 64-thread group peak at 507.4–508.4 (7,168–8,192 B).
+    - The reading: a moderate cap keeps the groups in flight on a narrower range of the weights, as in the read-pattern
+      results; too tight a cap starves the memory system. The address span itself isn't measured.
+  - **In DMK** (300 interleaved rounds; 32 cold weight copies, 2.11 GB):
+    - g1c (one output per 32-thread group, a 4 KiB array) takes 132.18 µs per call against the shipped kernel's 137.39
+      (499.8 against 480.8 GB/s). That is a per-round ratio of 0.9643 (p10–p90 0.9440–0.9845), 3.57% faster.
+    - g2c (two outputs, an 8 KiB array) is 3.45% faster, g2 (two outputs, no cap) 0.95%; the A/A control is −0.04%.
+    - Every arm's outputs are bit-identical to the shipped kernel's (0 of 14,336 differ). Only the thread mapping
+      changes; C2.1's sums and the epilogue don't.
+- Consequence:
+  - **g1c is the fused up+gate default in DMK** (the pre-registered 1% rule; the shipped kernel stays selectable as
+    `base`).
+  - **g2 is dropped:** it falls under 1%, and its p90 is above 1.
+  - **In-engine projection:** ~0.14 ms per token (5.2 µs × 32 layers × 0.85), until the integrated build is measured.
+  - **Correction to the 525.7 GB/s entry (2026-12-14, below):** the pattern has ~1.6 loads per thread in flight, not
+    four.
+  - **For GEMV design on this GPU:** the read rate follows loads per thread and the address range the resident groups
+    cover. Occupancy can be too high as well as too low.
+- Record: `phase3/upgate-2026-12-14/` (part-a-read-patterns.md, harness-all-r30.txt, window-1/harness-window.txt,
+  window-1/upgate-ab.txt); DMK `3741925` (the variants), `358da5c` (g1c the default).
+
+### 2026-12-14: Sharing each K/V load across a KV head's four query heads makes C2.4 decode attention slower in both mappings tried (negative result; Phase 3 doesn't integrate it)
+- Evidence: C2.4's decode kernel against two shared-read mappings, both bit-identical to it.
+  - **Method:** one query row, unprofiled, KV cold (≥ 256 MiB cycled), arms interleaved, two processes per mapping,
+    display off, in declared windows. ms per token = µs per layer × 32. The engine's 4K and 32K decode windows center
+    on 4,352 and 33,024 keys.
+  - **kv4** (one threadgroup per row and KV head; each SIMD group serves the 4 query heads in turn) is slower at every
+    depth. It is slower by 0.98 ms per token at 1,280 keys, 1.13 at 4,352, 1.89 at 8,448, 3.16 at 16,640 and 5.51 at
+    33,024. The same-bits control stays within −0.06 to +0.04 ms per token.
+  - **kvg4, MLX's shape** (one SIMD group per query head and stream; a KV head's 4 query heads share one threadgroup and
+    ~13 KB of group memory; the one-row code is unchanged) is faster only at 1,280 keys (+0.027 ms).
+    - It is slower by 0.26 ms per token at 4,352 keys (IQR 0.25–0.26), 0.48 at 8,448, 1.27 at 16,640 and 2.46 at
+      33,024.
+    - The 33,024-key figure is noisy: the two processes gave 0.81 and 4.74.
+  - **Why kv4 loses: residency and serialized chains.**
+    - A residency probe (device atomics, no timing) counts the SIMD groups in flight at once. At NSG 4, kv4 has 960
+      against the current kernel's 2,496; at NSG 1, 256 against 940. That is 2.6–3.7× fewer.
+    - Each kv4 SIMD group runs its four heads' chains one after another, so the chains are 4× longer.
+  - **Why there was little to win:**
+    - The K/V re-reads that the shared read removes were mostly L2/SLC hits already.
+    - At 32K, C2.4 already reads near the ceiling: 435 GB/s in the 2b depth sweep (profiled; the 2026-12-13 entry)
+      and 442 cold at 8,448 keys, against the 498.7 GB/s floor.
+    - kvg4 restores residency (3,088 SIMD groups in flight at NSG 4) and is still slower. Why it loses, rather than
+      breaking even, isn't isolated.
+  - **The exp on the shared kernels:** its bound is 0.094 / 0.067 ms per token at 4K / 32K for kv4, and 0.090 / 0.11
+    for kvg4.
+- Consequence:
+  - The shared KV read closes as a negative result.
+  - The route stays in DMK, off by default (`-Ddynamismlkernels.attention.sharedKv=off|rows|groups`), and is not
+    integrated. The conformance suite keeps running both mappings.
+  - The caveat in the exp entry below no longer applies: no shared-read kernel ships, so the faster exp isn't built.
+- Record: `phase3/shared-kv-2026-12-14/` (speed-window/summary.md, speed-window-v2/summary.md,
+  residency/c24-residency.txt); the cold read rates in `phase3/c24-short-context-case.md` (section 6); DMK `9ed6557`
+  (kv4), `b07b039` (off by default), `9e9adab` (kvg4), `c46c12e` (the residency probe).
+
+### 2026-12-14: Between its producer and consumer, the one-row SKINNY keeps its standalone saving: 0.84–1.15 of it in the first window (the 0.85 planning figure stays)
+- Evidence: the level-2 test (Phase 3 design note, section 17).
+  - **Method:** each one-row SKINNY family is timed in a producer → GEMV → consumer sequence. Unprofiled, cold weights
+    (≥ 256 MiB of copies cycled), 1,000 repetitions, every arm bit-identical.
+  - **The families:**
+    - q|k|v: Q4_K 6,144 × 4,096, norm → q|k|v → RoPE;
+    - o: Q4_K 4,096 × 4,096, reduce → o → residual;
+    - the head: Q6_K 128,256 × 4,096, final norm → head → sampler.
+  - **Transfer** = the saving in sequence ÷ the standalone saving, both against the generic SKINNY. The standalone
+    saving comes from two measures: paired per-repetition differences, and the shapes sweep (route on minus off).
+  - **The one-row entry, first window (15:50):**
+    - in sequence it saves 6.96 µs per call on q|k|v, 5.42 on o and 127.88 on the head;
+    - transfer, paired / shapes: q|k|v 1.09 / 0.91, o 1.10 / 1.15, the head 1.00 / 0.84.
+  - **The geometry entry, second window (17:51).** This entry uses llama.cpp's launch geometry: 64-thread groups, n / 4
+    of them, the fixed tree as shuffles.
+    - In sequence it saves 8.75 µs per call on q|k|v, 8.21 on o and 120.00 on the head. Standalone (paired), it saves
+      8.06, 6.92 and 119.27.
+    - Transfer, paired / shapes: q|k|v 1.09 / 1.03, o 1.19 / 1.13, the head 1.01 / 0.36.
+    - The one-row entry, re-measured in the same window, saves 7.71, 5.96 and 126.62 µs in sequence. Its transfer is
+      1.14 / 1.14, 1.22 / 1.27 and 1.01 / 0.40.
+  - **The head's shapes ratios in the second window (0.36, 0.40)** rest on one generic head reading of 1,234.87 µs in
+    the sweep, against a paired generic median of 1,056.38. The paired ratio is 1.01 for both entries.
+  - **Across both windows:** the paired transfer is 1.00–1.22. Leaving out that outlier, the shapes ratios run
+    0.84–1.27. The saving doesn't shrink in sequence.
+  - **Geometry against the one-row entry, in sequence:** 1.04 µs more saved per q|k|v call and 2.25 per o call, and
+    6.62 less on the head.
+- Consequence:
+  - 0.85, measured in the engine (ladder S1, the transfer entry below), stays the planning figure for GEMV-type
+    savings. The level-2 results support ~0.85–1.0, and 0.85 is the conservative end.
+  - The geometry entry goes into the integrated Phase 3 build, projected at ~0.10 ms per token over the one-row entry
+    at transfer ~1. Its in-engine figure comes from the integrated ladder.
+  - Routing the head back to the 256-thread entry (~7 µs per token) is a follow-up only if that ladder shows it.
+- Record: `phase3/standalone-window-2026-12-14/skinny/level2-collated.md`;
+  `phase3/standalone-window-2026-12-14b/skinny-geometry/` (level2-collated.md, level2/level2-report.txt,
+  shapes-off/run.log); DMK `9adeb3c` (Level2Probe), `ef59bb7` (the geometry entry).
+
+### 2026-12-14: A passed fence doesn't mean DynamisGPU has retired the submission, so the sampler ring could throw and close the model under pipelined decode (assumption disproved; fixed)
+- Evidence: an analysis of the Phase 3 pipelined builds, then three tests with and without a fix.
+  - **The assumption.** Since 2b, the Sampler's ring reused a slot once its fence had passed. The fence is an
+    MTLSharedEvent signal encoded before commit.
+  - **Why it fails.**
+    - DynamisGPU lets a buffer be mapped only after it has retired the submission that used it, and it retires a
+      submission only when it polls Metal's Completed status. The fence passes before that.
+    - If a host stall of at least one step's GPU time (14–23 ms: GC, descheduling, a cold JIT) ends in that gap, the
+      next draw's `map()` throws `ComputeException(INVALID_ARGUMENT)`, and `generate()` closes the model.
+    - It isn't a GPU data race: once the fence passes, the GPU is done with the buffer.
+    - Vulkan has the same shape: the timeline semaphore and the VkFence are separate signals.
+  - **Exposure:** only builds with pipelined decode (the Phase 3 branches). 0.2.0 has no ring, and engine main awaits
+    every step.
+  - **T1** (deterministic, no GPU): before the fix, 2 of 2 cases fail at the second draw with "Buffer has
+    recorded/in-flight GPU work or an active mapping". After it, 3 of 3 pass.
+  - **T2** (DMK stress, many encodes in flight: 8 phases × 2,000 draws × 3 repeats, 48,000 draws per backend):
+    - Metal and MoltenVK each ran 25 tests with 0 failures.
+    - The ring skipped 4,757 slots (Metal) and 3,658 (MoltenVK) whose fence had passed before retirement.
+    - When the host acted on the fence signal, 999–1,000 of 2,000 draws on Metal and 978–988 on MoltenVK met an
+      unretired slot. The window is open at every signal.
+    - The tokens equal the CPU twin's, and repeats are byte-identical.
+  - **T3** (the engine's pipelined decode on the real checkpoint). A test hook waits on the in-flight step's fence to
+    force the exposure.
+    - 2,466 skips in 4,910 hook waits; in a fresh JVM, 390 in 782.
+    - Every case is bit-identical to its unpipelined reference (tokens, session length, next-turn logits), and the
+      model stays open.
+- Consequence:
+  - **The fix (DMK `f70f44e`):**
+    - A slot is reused only after DynamisGPU has retired its last submission. The fence stays as a pre-filter.
+    - Only the runtime's "unretired" refusal reads as "not free"; any other map failure propagates.
+    - `RingStats` gains `skipped`.
+    - Bits and command order are unchanged, and the change is Java only. The four frozen captures pass with it (28 of
+      28 files identical).
+  - **Every other host-written per-step buffer in pipelined decode** is listed in the gate evidence with why it's safe:
+    - positions are staged through `encoder.upload`;
+    - the KV page table is written only when the page list grows, and the drain rule awaits the step in flight first;
+    - the rest are fresh, staged or GPU-only.
+  - **The rule:** reuse a host-written buffer only once the runtime has released it, never on a fence alone.
+  - **DynamisGPU's next release:** a non-throwing `GpuBuffer.idle()` (map's precondition) and javadoc on `map()`. The
+    Sampler then drops its exception probe.
+- Record: `phase3/sampler-race-2026-12-14.md`; `phase3/sampler-fix-2026-12-14/` (t1-before.log, B-metal.log,
+  C-moltenvk.log, G-t3.log, H-t3-fresh.log); `phase3/bits-sampler-2026-12-14.out`; `phase3/gate-evidence-phase3.md`;
+  DMK `f70f44e`; EI `951500b` (T3, test-only).
+
+### 2026-12-14: The 4K slow state didn't appear under a cool-down protocol, with or without a profiled cycle first (0 of 50 against 0 of 50), and is attributed to heat history pending a sustained-load test (hypothesis not supported; the qualification protocol changed)
+- Evidence: the slow-state probe on the fast-norm build, one window (14:17–15:44).
+  - **The probe's conditions:**
+    - 25 fresh processes in a seeded order;
+    - a 90 s cool-down before each, with the display off for every measured run;
+    - CI runners stopped, AC power and High Power mode.
+  - **Tokens:** all 147 requests at 4K drew their reference tokens.
+  - **Before the probe** (no per-process cool-down):
+    - 12 of 63 4K requests decoded in a slow state, at ×1.15–1.21 GPU time per step from the first token through the
+      128th. That held in every campaign but one, the overnight baselines (0 of 6).
+    - Ladders N and S1 had 10 of 20.
+    - Each of those requests followed a profiled decode() and generate() cycle in the same process, which made the
+      cycle the leading suspect.
+    - At 32K none were slow, and llama.cpp and MLX showed one state in every run.
+  - **The key comparison:**
+    - CTRL.p, BenchRun's order (the profiled cycles, then truncate(0) and the request): 0 of 50 slow (Wilson 0–7%).
+    - CTRL.u, the same cycles unprofiled, in JVMs that never profile: 0 of 50 (0–7%).
+    - Fisher's exact test gives p = 1.00. A request counts as slow when its GPU ms per step exceeds 1.08 × the depth's
+      fast level (13.13 ms).
+    - The older reference rule gives 2 of 50 against 0 of 50 (p = 0.49). The two rules agree on 98 of 100 requests.
+  - **Across every 4K request:**
+    - 1 of 147 was slow (ratio 1.084), 45–60 min into the window, with the thermal flag set.
+    - A JVM's first request: 0 of 5 per arm.
+    - macmon on or off made no difference (p = 0.50).
+    - The fast state ran 13.27 and 13.28 ms per step in the two arms.
+  - **llama.cpp and MLX,** fresh processes in the same window: 0 of 6 slow each. llama-bench's median was 78.75 tok/s,
+    with a 1.12% spread.
+  - **Heat:**
+    - In the probe's hot smoke run (GPU at 81–93 °C), even the warmed-up reference generate() cycle ran 11–20% slow.
+    - In the window, several processes' reference cycles were the noisy ones (13.1 → 14–15.4 ms), not their requests.
+    - The profiled cycles ran ~9% slower than unprofiled ones (14.47 against 13.26 ms per step), as profiling does.
+- Consequence:
+  - **Profiling isn't shown to cause the slow state.** The pre-registered trigger, "it vanishes without the profiled
+    cycle", isn't met.
+  - **Earlier request-path figures aren't flagged as contaminated.** They were taken without per-process cool-downs, so
+    their slow rates aren't comparable with the new protocol's.
+  - **The slow state is attributed to heat history,** pending a sustained-load test: back-to-back requests without
+    cool-downs, for all three engines. It is a named Phase 7 follow-up, not a Phase 3 gate item (the maintainer,
+    2026-12-14).
+  - **The Phase 3 qualification adopts the probe's conditions** (the maintainer, 2026-12-14):
+    - a fresh process per run, with one timed request and no warm-up beyond the request path's;
+    - no profiled cycle in any timed process;
+    - a 90 s cool-down before each process, display off, CI runners stopped, and AC and High Power checked per run;
+    - engines interleaved from a recorded seed, N = 15 per engine per depth;
+    - one slow rule for every engine (per-step time > 1.08 × that engine's own fast level), with the reference rule
+      alongside for ours;
+    - per-state medians and slow rates with Wilson intervals.
+- Record: `phase3/state-probe-2026-12-14/campaign/` (summary.md, display-check.md, states.csv);
+  `phase3/states-2026-12-14/README.md`; `phase3/qualification-protocol-draft-2026-12-14.md`, with the approved
+  additions; Phase 3 design note, section 19.
+
 ### 2026-12-14: A hardware exp2 would break C2.4's cross-backend bits, and C2.4's software exp costs under 0.05 ms per token today (design rationale, with a caveat for the shared KV read)
 - Evidence: every FP32 input in [−70, 0], the whole range C2.4's exp sees (1,116,471,298 values), on the M4 Max.
   - **Hardware exp2 against the contract:** `exp2(x·log2e)` differs from the contract's software exp on 12.05% of
