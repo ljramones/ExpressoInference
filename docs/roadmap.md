@@ -12,6 +12,10 @@ Phase 5 can overlap Phase 4 once 1, 2b and 3 are available. The Phase 4 result a
 
 EI can release independently. For integrated B4/S6 qualification, pin one EI bundle, Barista build and Cupping scanner candidate. Link the canonical scan report, service admission decision and generation receipt by digest or stable ID. Record the GGUF SHA-256, scanner rules and profile, tokenizer, selected template, renderer and policy versions alongside the builds. Barista owns B9 implementation. Cupping supplies the scanner and supporting qualification evidence. Cupping S6 records separate decisions for scanner distribution, Barista admission and EI compatibility. Barista owns Q1–Q6. The maintainer approved Q6 on 2026-12-16. Under the registered paired protocol, the median served/direct decode throughput ratio must reach 0.98 separately at 4K and 32K on the same incremental path. Phase 3 rates describe standalone decode. [Cupping roadmap](https://github.com/ljramones/Cupping/blob/main/docs/roadmap/Cupping-Roadmap.md)
 
+## Research handoffs · 26 December 2026
+
+The [research log and topic index](research-log.md) connects the published performance record to the open engine decisions. NNJava coordinates tokenizer planning, training, export and model semantics in its [coordinating roadmap](https://github.com/ljramones/NNJava/blob/main/docs/roadmap.md).
+
 ## Order and dependencies
 
 | # | Phase | Depends on | Relative size |
@@ -38,6 +42,9 @@ EI can release independently. For integrated B4/S6 qualification, pin one EI bun
 | 13·S | Native Image feasibility spike, and a CI native-image smoke job kept through Phases 6–12 (added 2026-12-14) | 5 | S |
 | PM | Precompiled Metal shaders (metallibs / binary archives), independent of GraalVM (added 2026-12-14) | — (earlier than 13; any time) | S (proposed) |
 | LC | Long context: quantized KV cache, opt-in (added 2026-12-11) | 7 (or earlier: an open decision for Phase 5's gate) | M |
+| KVC | Whole-context KV cache compression: INT8 formats G and H over prefill and decode, opt-in; an independent research and development track (added 2026-12-23) | — (independent; a prerequisite of no phase) | L (proposed) |
+| KVR | Select historical blocks and reuse a selection across decode steps, opt-in | Independent Metal study, optional combined arms | L (proposed) |
+| SPA | Measure five-row weight reuse, then evaluate shared historical reads | SPA-1 commissioned, SPA-2 through SPA-4 proposed | Research |
 | QT | Track: quant-type coverage, cross-cutting (added 2026-12-11) | per format | per format |
 | — | Deferred: CUDA / DGX Spark; MLA; dynamic sparse attention | — | prerequisites only |
 
@@ -588,6 +595,9 @@ For each family here and in Phases 10–12, give Barista and Cupping the actual 
 - **Size (relative):** M–L.
 
 ### Phase 7: Batched decode across sessions
+
+For shared-read comparisons, keep immutable prefix hits, query-dependent retrieval and actual tile reuse as separate measurements. [Serving and admission](research/shared-reads.md#phase-7-serving) · [KVR controls](research/kv-retrieval.md)
+
 - **Recorded (2026-12-11): GEMM selection above 16 tokens per pass.** Above 16 tokens, the GEMM path is chosen by the whole packed pass's row count (SKINNY up to 16; TILED, or FP16 reconstruction in the default tier, above), so packed prompts aren't batch-invariant today: the engine's packed prompt ingestion is qualified by tolerance. Batching beyond 16 tokens per pass needs GEMM selection independent of the co-packed rows.
 
 - **Recorded (2026-12-12): background pool allocation for KV growth.** 2b's growth pause comes mostly from the new pools' page zero-fill (~38 GB/s; first measurement 217 ms for 32K→64K, 845 ms for 128K→256K), not from the copy. 2b keeps the synchronous growth. Phase 7 allocates the next pools in the background once a cache passes ~75% full, so only the copy blocks a step (the maintainer).
@@ -829,6 +839,7 @@ For each family here and in Phases 10–12, give Barista and Cupping the actual 
 - **Contract and gates:** its own contract item, and its own accuracy gates and records, separate from FP16 KV.
 - **Why:** at 32K context, the floor rises from about 56 to about 77 tok/s on Llama 3.1 8B (the KV read per generated token falls from about 4.3 GB to about 1.6 GB, plus scales).
 - **Supersedes** the deferred INT8 KV item (one scale per token and KV head, stored quantized and dequantized to FP16 on read on M4). That design is the starting point.
+  - **Now KVC's format G (2026-12-23):** KVC owns the 8-bit formats G and H and their adoption decision. This track keeps the formats with fewer than 8 bits on either side (K8/V4, SealKV's K4V4), its dependency on Phase 7 and the timing decision at Phase 5's gate. KVC's results are an input to that decision where they exist, never a condition of it.
 - **Finer groups (2026-12-11):** the accuracy gates also compare scales per group of 32 dimensions, which Magnitude uses and which 4-bit values may need.
 - **Timing (an open decision for Phase 5's gate, 2026-12-13):** after Phase 7 as planned, or ahead of Phases 6 and 7 if long context is a priority. Inputs: the 32K %-of-floor after Phase 3, and SealKV's Apple measurements (encode cost, in-loop reconstruction cost).
 - **Leading reference (2026-12-13): SealKV** (see Sources), alongside the simpler K8/V4 plan. Its K4V4 stores 4.41 bits per value, which would cut the 32K KV read from about 4.3 GB to about 1.2 GB per token: the 32K floor would rise from about 56 to about 85 tok/s.
@@ -841,6 +852,10 @@ For each family here and in Phases 10–12, give Barista and Cupping the actual 
     - deterministic encoding;
     - sealing a function of position only, so prefill and decode reach the same state.
 - **Size (relative):** M.
+
+### KV compression and retrieval
+
+The independent KVC design covers INT8 prompt and generation caches. Its adoption decision remains open for each format. KVR proposes sparse attention with periodic refresh on Metal. LC retains the Phase 7 timing decision and the sub-8-bit formats. [KVC design and milestones](research/kv-compression.md) · [KVR design and milestones](research/kv-retrieval.md)
 
 ### Track: quant-type coverage (cross-cutting; added 2026-12-11)
 

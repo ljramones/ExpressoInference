@@ -1,0 +1,30 @@
+# Selective reads and persistent memory
+
+## KVR decision and controls
+
+KVR-0 through KVR-7 are proposed investigations. The December 25 design is the latest located note. No implementation, qualification or follow-up result was located. EI owns selection, validity, replay and fallback. DMK owns selector and attention kernels, DynamisGPU the buffers and dispatch. The first comparison is one Llama 3.1 8B request on Metal with FP16 KV. Keep complete backing for refresh, a causal recent window and newly committed tokens. Recompute attention for each query. A selection can go stale even if its indices remain valid.
+
+| Milestone | Comparison and falsifier |
+|---|---|
+| KVR-0 · Locality | On supported 4K/32K/64K/128K depths measure adjacent selected-block overlap and retained dense mass by layer/head. Change topic abruptly. An offline oracle upper bound below the index cost closes that workload. |
+| KVR-1 · Selection | Dense FP16 versus sparse refreshed every step at the same precision. Sweep budget, recency and block size. Verify full-coverage logits. Include prefill index build, scoring and selection. |
+| KVR-2 · Reuse | Fix the selector and compare stride 1 with 2, 3, 4 and 8. Report worst-case recall after a target shift, refresh spikes, both quality and elapsed time. Reject a stride whose staleness offsets its savings. |
+| KVR-3 · Storage | Optional qualified KVC G/H or mixed-format arm. Use within-format dense, per-step sparse and stride controls plus the FP16 oracle. Measure errors propagated through actual generation. |
+| KVR-4 · Layout | Direct indexed reads versus gather into contiguous memory on Metal. Charge index, gather traffic, scales, workspace, synchronization and actual peak residency. This arm can follow KVR-1/2 independently of compression. |
+| KVR-5 · Placement | Optional NPU scoring only after a viable Metal baseline. Compare current-query handoff and earlier-query prediction. Include fallback, placement uncertainty and GPU contention. |
+| KVR-6 · Serving | With Phase 7, compare synchronized refresh and request-private schedules at equal batch. Measure skew, admission, p99 and cancellation with new arrivals mid-stride. NPU scoring is optional. |
+| KVR-7 · Adoption | Decide by workload and backend. Require end-to-end benefit over the relevant controls within frozen quality limits. A single-request Metal decision can precede optional arms. |
+
+Bind selections to request, layer/head, representation, position, generation and refresh policy. Invalidate on reset, eviction, slot reuse, fork and truncation. Each verifier row observes only its visible history. Compare dense, pure sparse, and fallback-inclusive results on identifier copying, multilingual content, conflicting facts and shifting multi-hop targets. Report fallback reason and frequency, any required full replay, TTFT, steady and refresh latency, throughput, disk and whole-process peak. Resuming dense attention on an already approximated trajectory cannot recover earlier omitted context. Approximate attention requires explicit opt-in.
+
+StrideKV's A100 CPU-offload experiment found stride-two gains of 34.4–66.0% over per-step ShadowKV retrieval at equal batch. Its Llama 3.1 8B 128K RULER score fell from 81.94 to 80.50. The 85.53 dense comparator came from earlier work. Unified memory changes the transfer cost and batch-one economics. Earlier NNJava coordinate-extrema pruning kept all 1,536 groups, making selector overhead a real falsifier. [StrideKV source](https://github.com/iPPLab/StrideKV/tree/9828b4785c9a1b39c275cc4b66529e34ea63d0d2) · [Paper](https://arxiv.org/abs/2612.35527) · [KVC](kv-compression.md) · [Phase 7 controls](shared-reads.md#phase-7-serving)
+
+## Persistent and bounded alternatives
+
+| Mechanism and owner | Evidence boundary and next comparison |
+|---|---|
+| **BridgeKV** learns a bridge from a large teacher's prefix KV to a small decoder. NNJava owns pair-specific fitting, EI would own execution on compatible models and a shared tokenizer. | Authors' A40, 1K prompt and 256 outputs measured 2.96 s for 8B→1B versus 8.83 s for 8B alone and 2.80 s for 1B alone. Their 33.86× figure was simulated on another system. Compare bridge build, teacher prefill, repeated use, decode and held-out quality against both unbridged models. [Paper](https://arxiv.org/abs/2611.11761) |
+| **MoKV** pre-encodes quantized, position-aligned external experts on disk and routes top-k into a bounded decode bank. Serving owns corpus authorization, routing and deletion of cached mounts. | Authors describe strong targeted recall and weaker paraphrase under lexical routing. Compare full context, same-router text RAG and mounted KV on unseen queries, including absent facts. Charge preprocessing, disk, route mistakes, I/O and warm versus cold requests. Removing an expert file does not establish exact unlearning across copies and sessions. [Source](https://github.com/yoroxi-lab/yoroxi-mokv/tree/31f114589599c03b3227926b35d7bd803d0f32cf) |
+| **Hybrid CLS-v2** combines compact adapted weights, selected content, optional parsers and overflow detection. Adaptation needs sequence isolation and reset. | The authors distinguish 27.19 MiB cold state, roughly 142 MiB active state and roughly 20.8 GiB process VRAM in one suite. Their overloaded code example reports 75% pure and 100% assisted quality with fallback. Ablate adapter, salience, parsers and token cache separately. Measure false negatives, spill frequency, full-context replay and peak memory during prefill. [Source](https://github.com/Symbolia-Assurance/hybrid-cls-v2/tree/4773d129f8ffa436779e5b92a13b92a7aba65873) |
+
+All three remain comparative research. A persistent store requires an explicit authorized sharing domain, retention policy, revocation and reset proof before reuse. Full backing, disk and training state count even where active KV plateaus. LastKV uses compatible trained weights and shares older layer state across layers. Its reference recurrence and proposed LKV decisions belong with NNJava's model research. [NNJava roadmap](https://github.com/ljramones/NNJava/blob/main/docs/roadmap.md)

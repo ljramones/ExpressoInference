@@ -1,5 +1,16 @@
 # ExpressoInference research log
 
+## Research index · 26 December 2026
+
+| Question | Evidence and decision |
+|---|---|
+| Which engine, workload and timing boundary qualified? | [Release comparisons, startup, MoE and heterogeneous execution](research/engine-evidence.md) |
+| Can five-row verification or shared-prefix serving reduce time? | [SPA and speculative alternatives](research/shared-reads.md) |
+| How much whole-context KV fits at each precision? | [KVC formats, arithmetic, gates and lifecycle](research/kv-compression.md) |
+| Which history must be read, recomputed or retained? | [KVR, external memory and bounded state](research/kv-retrieval.md) |
+| When can a tokenizer or model change enter the engine? | [5x qualification](roadmap.md#phase-5x-shared-tokenizer) · [Dynamic tokenization](roadmap.md#dynamic-tokenization-optional-model-capability) · [NNJava research](https://github.com/ljramones/NNJava/blob/main/docs/roadmap.md) |
+
+
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
 ### 2026-12-14: A hardware exp2 would break C2.4's cross-backend bits, and C2.4's software exp costs under 0.05 ms per token today (design rationale, with a caveat for the shared KV read)
