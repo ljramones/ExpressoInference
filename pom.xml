@@ -26,6 +26,9 @@
         <!-- DynamisGPU 2.0 runtime; the LLM kernels come from DynamisMLKernels. See docs/runtime.md. -->
         <dynamisgpu.version>2.1.0</dynamisgpu.version>
         <dynamismlkernels.version>0.2.1</dynamismlkernels.version>
+        <!-- Phase 5x: the Burr tokenizer release (bundle pinned by SHA-256 in .github/scripts/install-bundles.sh). The
+             engine refuses to create a tokenizer if the loaded Burr jar reports another version. -->
+        <burr.version>0.1.0</burr.version>
         <project.build.outputTimestamp>2026-12-16T00:00:00Z</project.build.outputTimestamp>
     </properties>
     <dependencies>
@@ -33,6 +36,9 @@
         <dependency><groupId>org.dynamisengine</groupId><artifactId>dynamis-gpu-metal</artifactId><version>${dynamisgpu.version}</version></dependency>
         <dependency><groupId>org.dynamisengine</groupId><artifactId>dynamis-ml-kernels-gpu</artifactId><version>${dynamismlkernels.version}</version></dependency>
         <dependency><groupId>org.dynamisengine</groupId><artifactId>dynamis-ml-kernels-cpu</artifactId><version>${dynamismlkernels.version}</version></dependency>
+        <dependency><groupId>org.dynamisengine</groupId><artifactId>burr</artifactId><version>${burr.version}</version></dependency>
+        <!-- Phase 5x, Gate B: Burr's released conformance suite, replayed through the engine's facade (tests only). -->
+        <dependency><groupId>org.dynamisengine</groupId><artifactId>burr</artifactId><version>${burr.version}</version><classifier>conformance</classifier><scope>test</scope></dependency>
         <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.11.0</version><scope>test</scope></dependency>
     </dependencies>
     <build>

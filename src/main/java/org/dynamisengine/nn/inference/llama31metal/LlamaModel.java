@@ -449,7 +449,8 @@ public final class LlamaModel implements AutoCloseable {
         var request = new Receipt.Request(r.startPosition(), r.prompt().length, Identity.sha256(r.prompt()), r.maxNewTokens(),
                 r.output().length, Identity.sha256(r.output()), r.reason());
         return new Receipt(Identity.engineVersion(), Identity.CONTRACT, numericMode(), Identity.kernelLibraryVersion(),
-                Identity.shaderManifestDigest(), Identity.gpuRuntimeVersion(), modelDigest(), tokenizerDigest(), null,
+                Identity.shaderManifestDigest(), Identity.gpuRuntimeVersion(), modelDigest(), tokenizerDigest(),
+                tokenizer().libraryVersion(), tokenizer().definitionSchema(), tokenizer().definitionDigest(), null,
                 sampling, execution, request);
     }
 

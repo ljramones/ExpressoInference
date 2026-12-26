@@ -41,7 +41,8 @@ final class Identity {
     static final String UNKNOWN = "unknown";
 
     private static final class Versions {
-        static final String ENGINE = engine();
+        static final String ENGINE = engine("version");
+        static final String TOKENIZER_PIN = engine("tokenizer.library.version");
         static final String KERNELS = mavenVersion(org.dynamisengine.nn.gpu.primitives.QuantizedGemm.class, "org.dynamisengine", "dynamis-ml-kernels-gpu");
         static final String RUNTIME = mavenVersion(GpuDevice.class, "org.dynamisengine", "dynamis-gpu-api");
         static final String MANIFEST = shaderManifest(org.dynamisengine.nn.gpu.primitives.QuantizedGemm.class);
@@ -49,18 +50,20 @@ final class Identity {
     }
 
     static String engineVersion() { return Versions.ENGINE; }
+    /** Phase 5x: the Burr version the engine was built against (the pom's {@code burr.version}); unknown outside Maven. */
+    static String tokenizerLibraryPin() { return Versions.TOKENIZER_PIN; }
     static String kernelLibraryVersion() { return Versions.KERNELS; }
     static String gpuRuntimeVersion() { return Versions.RUNTIME; }
     static String shaderManifestDigest() { return Versions.MANIFEST; }
     static String osBuild() { return Versions.OS_BUILD; }
 
-    /** The engine's version, from the build-filtered resource; unknown if it wasn't filtered (built outside Maven). */
-    private static String engine() {
+    /** A value of the build-filtered resource (the engine's version, the Burr pin); unknown if it wasn't filtered (built outside Maven). */
+    private static String engine(String key) {
         try (InputStream in = Identity.class.getResourceAsStream("expresso-inference.properties")) {
             if (in == null) return UNKNOWN;
             var p = new Properties();
             p.load(in);
-            String v = p.getProperty("version", UNKNOWN).trim();
+            String v = p.getProperty(key, UNKNOWN).trim();
             return v.isEmpty() || v.contains("${") ? UNKNOWN : v;
         } catch (IOException e) {
             return UNKNOWN;
