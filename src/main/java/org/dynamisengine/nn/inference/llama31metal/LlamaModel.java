@@ -281,6 +281,12 @@ public final class LlamaModel implements AutoCloseable {
     /** Test hook (Phase 3 pipelining): the device gather's FP16 embedding rows for {@code ids}, row t at 2 * 4096 * t. */
     synchronized byte[] gatherEmbeddings(int[] ids) { requireOpen(); return graph.gatherEmbeddings(ids); }
 
+    /** Test hook (the sampler race, 2026-12-14): the device sampler's ring counters. */
+    synchronized org.dynamisengine.nn.gpu.primitives.Sampler.RingStats samplerRing() { requireOpen(); return graph.samplerRing(); }
+
+    /** Test hook: pipelined steps that waited for the step in flight to signal (-Dexpresso.test.retirementWindow=true). */
+    synchronized long retirementWindowWaits() { requireOpen(); return graph.retirementWindowWaits(); }
+
     /** Test hook: the FP16 embedding row the unpipelined input path uploads for {@code id} (host dequantize, then RNE). */
     synchronized byte[] hostEmbedding(int id) {
         requireOpen();
