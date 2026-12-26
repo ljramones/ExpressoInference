@@ -182,7 +182,10 @@ final class MetalGraph implements AutoCloseable {
     private void growFor(int need) {
         var stats = cache.stats();
         int pages = stats.pages(), used = pages - stats.free();
-        if (used + need > maxPages) throw new KvCapacityException(need, maxPages - used, maxPages, PAGE_BYTES);
+        if (used + need > maxPages) {
+            refusals++;
+            throw new KvCapacityException(need, maxPages - used, maxPages, PAGE_BYTES);
+        }
         if (need <= stats.free()) return;
         int target = Math.min(maxPages, Math.max(2 * pages, used + need));
         if (target <= pages) return;   // at the ceiling: reserve reports the shortage
@@ -191,6 +194,35 @@ final class MetalGraph implements AutoCloseable {
     }
 
     List<LlamaModel.KvGrowth> growths() { return List.copyOf(growths); }
+
+    /** Phase 3·O: passes and admissions refused for KV ({@link KvCapacityException}) since the model opened. */
+    private long refusals;
+    long refusals() { return refusals; }
+    /** Phase 3·O: the number of KV growths so far, so a metrics hook sees a new one without copying the list. */
+    int growthCount() { return growths.size(); }
+    LlamaModel.KvGrowth growth(int index) { return growths.get(index); }
+
+    /**
+     * Phase 3·O receipt: the engine's own route choices, from the flags and counters it already holds (the fold's layer
+     * counts are the last one-row step's). DynamisMLKernels' internal routes are selected by its flags and the device
+     * fingerprint, which the receipt records beside these.
+     */
+    java.util.Map<String, String> routes() {
+        var r = new java.util.TreeMap<String, String>();
+        r.put("attention.decode", attentionMode());
+        r.put("attention.prefill", prefillMode());
+        r.put("fusedQkv.layers", Integer.toString(fusedLayers));
+        r.put("qkvSingle", qkvSingleMode);
+        r.put("qkvSingle.layers", Integer.toString(singleRowQkvLayers()));
+        r.put("qkvNorm", Boolean.toString(qkvNorm));
+        r.put("packedQkv.supported", Boolean.toString(quant.supportsPackedQkv()));
+        r.put("foldRopeKv", foldMode.name().toLowerCase(java.util.Locale.ROOT));
+        r.put("foldRopeKv.foldedLayers", Integer.toString(foldedLayers));
+        r.put("foldRopeKv.fallbackLayers", Integer.toString(fallbackLayers));
+        r.put("fusedUpGate", fusedUpGateAvailable ? "available" : "unsupported");
+        r.put("reconstruction.weights", Integer.toString(directWeights()));
+        return r;
+    }
 
     /** Set between requests on this single-owner synchronous session. Zero signals exact fallback. */
     public int prefillReconstruction(boolean requested) {
