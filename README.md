@@ -16,12 +16,12 @@ The engine has no dependency on the NNJava framework, its training stack or NNJa
 
 ## Roadmap and status
 
-**Where we are (2026-12-15):** Phases 2a, 2b and 3 are done.
+**Where we are (2026-12-29):** Phases 1, 2a, 2b and 3 are done, and 0.3.0 is the published release.
 - **2a, the deterministic foundation:** same-device determinism; batch invariance proven in the engine on every row of passes of up to 16 tokens at 4K and 32K; a fast exact mode for identical results across devices.
 - **2b, the serving foundation:** growable KV with admission and a typed refusal at the memory ceiling; logit masks and bias; a multi-row vocabulary head; seeds on fork; zero allocation per decode step.
 - **3, decode speed (0.3.0):** pipelined decode (the host prepares step n+1 while the GPU runs step n), fast kernel routes for single-token decode, the stacked q|k|v projection, decode pipelines created at load, and an observability slice (metrics, JFR events, a reproducibility receipt per request). Every change is bit-identical to 2a's frozen captures in both modes. Phase 3 closed at its tier 2 at both depths.
 
-Next: Phase 4, prompt-lookup speculation.
+Next: Phase 4, prompt-lookup speculation. It has no recorded start; its groundwork port is unmerged, and its gate decisions of 2026-12-29 put exact verification first ([Phase 4](docs/roadmap.md#phase-4-speculative-i-prompt-lookup-drafter)). The shared tokenizer adapter (5x) has a local release candidate under qualification ([5x](docs/roadmap.md#phase-5x-shared-tokenizer)).
 
 | | Decode 4K / 32K | Prompt 4K / 32K |
 |---|---:|---:|
@@ -53,27 +53,28 @@ Next: Phase 4, prompt-lookup speculation.
 
 Why: in Phase 2b's overnight run, display-on runs were 2.3% slower at 32K, and background load moved single runs between GPU states, from 4% slower to 2% faster. Comparisons across sessions name the protocol version.
 
-| Phase | What | Status | Date |
+| Phase | What | Status | Gate date |
 |---|---|---|---|
 | 1 | Baseline and benchmarks | Done | 2026-12-09 |
 | 2a | Deterministic kernels, contract v2, fast exact mode | Done | 2026-12-12 |
 | 2b | Serving foundation (KV growth, masks, zero allocation) | Done | 2026-12-13 |
 | 3 | Decode speed (closed at tier 2: 81.56 / 46.23 tok/s) | Done | 2026-12-15 |
-| 4 | Prompt-lookup speculation (with shared-read attention and a GPU-resident verify loop) | Planned | ~2026-12-21 |
-| — | Load time (a parallel repack, then a repacked-weight cache; alongside Phase 4) | Planned | ~2026-12-19 |
-| 5 | General Llama-family loading from GGUF | Planned | ~2026-12-23 |
-| 5b | Engine API for Barista (5b-1, after Phase 4) and chat rendering (5b-2, with Phase 5) | Planned | Open |
-| 6 | Qwen3 and Gemma 3 | Planned | ~2026-12-26 |
-| 7 | Batching and serving | Planned | ~2026-12-30 |
-| 7b | Prompt processing and time to first token | Planned | ~2027-01-02 |
-| 8 | Structured output | Planned | ~2027-01-05 |
-| 9 | Drafter speculation | Planned | ~2027-01-08 |
-| 10 | Mixture-of-experts models | Planned | ~2027-01-12 |
-| 11 | gpt-oss | Planned | ~2027-01-15 |
-| 12 | Hybrid linear-attention models | Planned | ~2027-01-19 |
-| 13 | Native compilation and deployment (GraalVM Native Image) | Planned | not yet scheduled |
+| 4 | Prompt-lookup speculation (exact verification first; shared-read attention only if needed) | Open, not started | — |
+| — | Load time (a parallel repack, then a repacked-weight cache; alongside Phase 4) | Planned | — |
+| 5 | General Llama-family loading from GGUF | Planned | — |
+| 5x | Shared tokenizer adapter (Burr) for the current Llama model | Candidate under qualification | — |
+| 5b | Engine API for Barista (5b-1, after Phase 4 and qualified 5x) and chat rendering (5b-2, with Phase 5) | Planned | — |
+| 6 | Qwen3 and Gemma 3 | Planned | — |
+| 7 | Batching and serving | Planned | — |
+| 7b | Prompt processing and time to first token | Planned | — |
+| 8 | Structured output | Planned | — |
+| 9 | Drafter speculation | Planned | — |
+| 10 | Mixture-of-experts models | Planned | — |
+| 11 | gpt-oss | Planned | — |
+| 12 | Hybrid linear-attention models | Planned | — |
+| 13 | Native compilation and deployment (GraalVM Native Image) | Planned | — |
 
-*Dates are projections from the pace so far, revised at each phase gate, not commitments. Last revised at Phase 3's close (2026-12-16). Phase 4's date assumes the shared-read multi-row attention kernel works on its first design (the Phase 3 shared-KV mappings did not). If it misses, the fallback is drafting off at long context, which needs a gate amendment; Phase 4 and everything after it would move. Phase 13 is scheduled after Phase 5's gate, from its feasibility spike. Full roadmap: [docs/roadmap.md](docs/roadmap.md).*
+*Dates are recorded gate dates. The projected dates published at Phase 3's close (2026-12-16) lapsed and were withdrawn on 2026-12-29; a phase without a recorded start has no projected date. Phase 4's shared-read attention kernel is conditional, and drafting off at long context doesn't waive its verify-cost gate. Phase 13 is scheduled after Phase 5's gate, from its feasibility spike. Status, gates and the phase record: [docs/roadmap.md](docs/roadmap.md).*
 
 What the measurements found along the way, including the hypotheses they disproved, is in the [research log](docs/research-log.md).
 

@@ -1,20 +1,23 @@
 # ExpressoInference roadmap
 
 The phase plan: each phase's goal, dependencies, scope, exit gate and relative size. It is updated at every phase gate,
-and the README's "Roadmap and status" section summarises it with projected dates. Sizes compare phases with one another
-and carry no time estimate; the README's dates are projections from the pace so far, not commitments.
+and the README's "Roadmap and status" section summarises it. Sizes compare phases with one another and carry no time
+estimate. The README shows recorded gate dates only: its earlier projected dates lapsed and were withdrawn on
+2026-12-29, and the phase record below is the authoritative status.
 
 ## Handoff to Barista and Cupping (2026-12-16)
 
 EI 0.3.0 closed Phase 3 at tier 2. Barista B0–B2 keeps its 0.2.0 blocking-generation baseline for the direct and loopback comparison on the approved M4 Max. Use the shared GPU lock between engine timing windows. Evaluate 0.3.0 separately before changing the pin. Two requests must share one model load and use distinct sessions. [Barista roadmap](https://github.com/ljramones/Barista/blob/main/docs/roadmap/Barista-Roadmap.md)
 
-Phase 5 can overlap Phase 4 once 1, 2b and 3 are available. The Phase 4 result and the serving prerequisites below gate 5b-1. Barista can exercise committed streaming and cancellation on that bundle and chat on Phase 5 with 5b-2. B3 closes after both. As of 2026-12-16, the README projects Phase 4 at ~2026-12-21, Phase 5 at ~2026-12-23 and Phase 7 at ~2026-12-30. Both 5b-1 and Barista 1.0 have open dates. [Engine schedule](../README.md)
+Phase 5 can overlap Phase 4 once 1, 2b and 3 are available. The Phase 4 result and the serving prerequisites below gate 5b-1. Barista can exercise committed streaming and cancellation on that bundle and chat on Phase 5 with 5b-2. B3 closes after both. As of 2026-12-16, the README projected Phase 4 at ~2026-12-21, Phase 5 at ~2026-12-23 and Phase 7 at ~2026-12-30; those projections lapsed and were withdrawn on 2026-12-29, and no phase without a recorded start has a projected date. Both 5b-1 and Barista 1.0 have open dates. [Engine status](../README.md#roadmap-and-status) · [Phase record](#order-and-dependencies)
 
 EI can release independently. For integrated B4/S6 qualification, pin one EI bundle, Barista build and Cupping scanner candidate. Link the canonical scan report, service admission decision and generation receipt by digest or stable ID. Record the GGUF SHA-256, scanner rules and profile, tokenizer, selected template, renderer and policy versions alongside the builds. Barista owns B9 implementation. Cupping supplies the scanner and supporting qualification evidence. Cupping S6 records separate decisions for scanner distribution, Barista admission and EI compatibility. Barista owns Q1–Q6. The maintainer approved Q6 on 2026-12-16. Under the registered paired protocol, the median served/direct decode throughput ratio must reach 0.98 separately at 4K and 32K on the same incremental path. Phase 3 rates describe standalone decode. [Cupping roadmap](https://github.com/ljramones/Cupping/blob/main/docs/roadmap/Cupping-Roadmap.md)
 
-## Research handoffs · 26 December 2026
+## Research handoffs · 26 and 29 December 2026
 
 The [research log and topic index](research-log.md) connects the published performance record to the open engine decisions. NNJava coordinates tokenizer planning, training, export and model semantics in its [coordinating roadmap](https://github.com/ljramones/NNJava/blob/main/docs/roadmap.md).
+
+The 29 December EI-IRX handoff carries the corrected Inferrax findings, llama.blood's feasibility review (SPA-0) and SPA-1 into four investigations and a Phase 7 revisit. Ordinary deterministic single-token execution with speculation off becomes the exactness reference for every new path, and evidence is qualified in order: bits, then repeatability, then timing. After independent review, the maintainer adopted the Phase 4 gate decisions of 29 December prospectively: A5 and A6 restored, the Bits gate strengthened, both audits required before performance sign-off, and EI-IRX-3 planned as the first diagnostic. No experiment is authorized, and nothing has been run or measured. [EI-IRX assessment plan](research/ei-irx.md) · [Gate decisions](research/ei-irx.md#phase-4-gate-decisions) · [Phase 4](#phase-4-speculative-i-prompt-lookup-drafter) · [Phase 7](#phase-7-batched-decode-across-sessions) · [Phase 10](#phase-10-moe-qwen3-30b-a3b-then-mixtral)
 
 ## Order and dependencies
 
@@ -44,7 +47,8 @@ The [research log and topic index](research-log.md) connects the published perfo
 | LC | Long context: quantized KV cache, opt-in (added 2026-12-11) | 7 (or earlier: an open decision for Phase 5's gate) | M |
 | KVC | Whole-context KV cache compression: INT8 formats G and H over prefill and decode, opt-in; an independent research and development track (added 2026-12-23) | — (independent; a prerequisite of no phase) | L (proposed) |
 | KVR | Select historical blocks and reuse a selection across decode steps, opt-in | Independent Metal study, optional combined arms | L (proposed) |
-| SPA | Measure five-row weight reuse, then evaluate shared historical reads | SPA-1 commissioned, SPA-2 through SPA-4 proposed | Research |
+| SPA | Measure five-row weight reuse, then evaluate shared historical reads | SPA-1 reported 2026-12-26: bits pass, no qualified timing. Its matched R4/R5 timing and SPA-2 through SPA-4 proposed ([SPA-1](research/shared-reads.md#spa-1-five-row-skinny)) | Research |
+| IRX | EI-IRX-1 to EI-IRX-4: memory-traffic and synchronization audits, the batch-invariant verification arm test, MoE residency (proposed 2026-12-29; Phase 4 decisions adopted 2026-12-29; none run; [plan](research/ei-irx.md)) | EI-IRX-3 first: 2b, released 0.3.0 as the reference and the Phase 4 port as the candidate once its provenance is established. EI-IRX-2 and EI-IRX-1: after EI-IRX-3's first probe. EI-IRX-4: 10, only if expert residency is introduced | Research |
 | QT | Track: quant-type coverage, cross-cutting (added 2026-12-11) | per format | per format |
 | — | Deferred: CUDA / DGX Spark; MLA; dynamic sparse attention | — | prerequisites only |
 
@@ -418,10 +422,14 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
 
 - **Goal:** Faster decode on work grounded in the input (edits, code, summaries that quote, agent tool output), with output byte-identical to plain decode.
 - **Depends on:** 2b. It needs batch-invariant verify rows, the multi-row head, the Gumbel-max sampler and attention for 1–16 query rows. It doesn't need Phase 3.
+- **Status (2026-12-29):** open. The phase record has no start or gate, and no Phase 4 qualification run exists. The groundwork port ([`p4/groundwork-port`](https://github.com/ljramones/ExpressoInference/tree/p4/groundwork-port) at `b2afabd`) is unmerged; SPA-0 and SPA-1 tested it.
+  - **Registration:** the maintainer's *Phase 4 registration, consolidated* of 2026-12-15, made before any Phase 4 data (SHA-256 `d6980957f3941e6d14fe2ef68be5f76ed5056f0148ee141de760bd7409b2bad6`; [sources](research/ei-irx.md#sources)), registers gates A1–A6, the recorded measurements, the drafter configuration and the order rules.
+  - **Gate decisions (adopted 2026-12-29, after independent review; prospective):** A5 and A6 restored to the exit gate, the Bits gate strengthened, and the EI-IRX work below. They apply to qualification runs not yet made, and no earlier result is reclassified. [Registration-to-gate comparison](research/ei-irx.md#phase-4-gate-decisions)
+  - **What each item is:** *adopted requirements* are the exit gate below; *unexecuted tests* are every Phase 4 gate test, none of which has run; *unimplemented capabilities* are the adaptive drafting policy and its explicit off switch. The registered 1,000-prompt corpus is not yet built.
 - **In:**
   - **Drafter:** n-gram lookup over the prompt and the generated tokens, with no weight reads.
   - **Verify:** append k+1 ≤ 16 rows through Phase 2a's rows and 2b's multi-row head.
-  - **Accept and rollback:** on-device accept, KV rollback via `truncate`, and an adaptive draft width with an off switch when acceptance is low.
+  - **Accept and rollback:** on-device accept, KV rollback via `truncate`, and an adaptive draft width with an off switch when acceptance is low. The adaptive width and the off switch are not implemented yet (the pending deliverable below).
   - **Sampled decoding:** accept while each draft token equals the token the Gumbel-max sampler draws from the target logits. For a deterministic drafter such as prompt lookup, this accepts with the same probability as rejection sampling, and the output equals plain sampled decode.
   - **Corpora:** public workload sets, pinned by SHA-256 before any measurement: one grounded in the input, one with no matches.
   - **Multi-row attention traffic (2026-12-10):** defined and measured here (retired from W2): bytes read per verify pass against 1–16 rows.
@@ -429,14 +437,42 @@ Sizes compare phases with one another (S < M < M–L < L) and carry no time esti
     - **Measured:** both paths, scalar and the matrix-unit kernel, by hit rate on the target workloads; scalar is the starting assumption.
     - **Cost:** hits cost more than they would on matrix units (the maintainer: the scalar ceiling is about 2.2× at 8 rows), but they never cost the misses.
 - **Out:** model drafters (Phase 9); tree speculation.
-- **Exit gate:**
-  - **Bits:** greedy and sampled output are byte-identical to plain decode on the 4K/32K fixtures and a 1,000-prompt corpus.
-  - **Verify cost:** ≤ 1.1× a decode step for k ≤ 4 at 4K and 32K, with the cost curve up to k = 15 published.
-  - **Prefill and drafting:** prefill unchanged (±1%, using the 32K protocol), and drafting reads no weights.
-  - **Speedup:** ≥ 1.6× on the input-grounded corpus and ≥ 0.98× on the no-match corpus.
+- **Pending deliverable before A5: the adaptive drafting policy and an explicit off switch** (not implemented; the port has neither):
+  - The registration's design requirement stands: start at k = 1, widen only on acceptance, collapse to narrow on the first rejection. The policy's inputs, width steps, off threshold and any probing after it turns off are frozen before the A5 timing.
+  - Fixed-width verification is qualified first. Without the policy, A5 remains open.
+  - Turning speculation off at 32K doesn't waive the fixed-width verify-cost requirement. A fallback that changes acceptance needs its own A6 decision.
+- **EI-IRX work in Phase 4 (decided 2026-12-29; planned, not authorized to run):** [assessment plan](research/ei-irx.md)
+  - **First future diagnostic, [EI-IRX-3](research/ei-irx.md#ei-irx-3-batch-invariant-speculative-verification):** k = 4, DEFAULT, one preselected 4K and one preselected 32K checkpoint. The arms are ordinary decode, ordinary repeat, unrejected verification, a span-matched control, and forced rejection with repair, all at a matching prefix and position. It records the measured acceptance events, the window rows and the post-window state. SPA-1's R1 unwritten-row case is a required negative control. The arms carry descriptive names so that they are not confused with registration items A1–A6.
+  - **Reference and candidate:** released 0.3.0 with its pinned released dependencies is the reference, and it first reproduces the four frozen captures. The groundwork port is the candidate only after its exact source, artifact and dependency provenance is established, including the DynamisMLKernels SNAPSHOT discrepancy ([SPA-1](research/shared-reads.md#spa-1-five-row-skinny)). An ordinary speculation-off control on that same candidate stack must match the released baseline before any difference is attributed to verification. Until then, integrated verification is blocked. A release-only projection probe cannot qualify the port.
+  - **Audits before performance sign-off, [EI-IRX-2](research/ei-irx.md#ei-irx-2-submission-and-synchronization-audit) and [EI-IRX-1](research/ei-irx.md#ei-irx-1-memory-traffic-and-materialization-audit):** submission and wait counts, and the memory inventory, after the initial correctness probe. Each needs a reviewed disposition before Phase 4 performance sign-off: a supported negative finding, or an owned and costed finding with an explicit decision. An inconclusive or missing assessment remains open. Neither by itself requires an optimization or blocks correctness work. The [materiality](research/ei-irx.md#materiality) rules are frozen before any candidate comparison.
+  - **Host admission:** timing and every hardware diagnostic, scored or not, follow the [host admission](research/ei-irx.md#host-admission) rules. A vetoed run supplies no timing evidence. These decisions grant no diagnostic or timing authority.
+  - **R5 projections:** adopted only after the matched R4/R5 five-row comparison with attention fixed ([SPA-1](research/shared-reads.md#spa-1-five-row-skinny)). R5 and R8 correctness carries no speed claim.
+  - **Shared-read attention (SPA-2), conditional:** qualified separately only if the 32K verify-cost gate fails with per-row C2.4 after EI-IRX-3's bits pass. Each row keeps its own C2.4 arithmetic and causal order; split-and-merge stays unqualified.
+  - **Effect on exit:**
+    - a Bits failure blocks exact-mode exit, whatever the speed;
+    - A5 stays open until the adaptive policy exists and passes;
+    - EI-IRX-1 or EI-IRX-2 without a reviewed disposition holds performance sign-off, not the correctness gates;
+    - integrated verification stays blocked until the candidate's provenance is established;
+    - SPA-2 matters only if its condition arises, and EI-IRX-4 does not affect Phase 4.
+- **Exit gate** (registered 2026-12-15; Bits strengthened and A5 and A6 restored on 2026-12-29; none tested):
+  - **Bits (A1):** greedy and sampled output are byte-identical to plain decode on the 4K/32K fixtures and a 1,000-prompt corpus. Strengthened on 2026-12-29 ([exactness rules](research/ei-irx.md#exactness-rules)):
+    - **Reference:** ordinary deterministic single-token execution with speculation off, for each numeric mode, at the same model, fixture, prefix, position and mode.
+    - **Greedy:** every finite FP32 logit of the full vector (also where the winner is unchanged), the emitted IDs, and the logically committed KV contents and positions are bitwise equal. A non-finite value fails. Committed state is compared in a canonical logical order; unused capacity, uncommitted scratch and physical addresses are excluded. State that cannot be read is reported as unverified and doesn't pass.
+    - **Sampled:** against ordinary sampled decoding under identical seeds, draw streams, sampling settings and prefixes: identical draws and sampled outputs, matching committed state, and equal per-step logits at the same prefix. Greedy and sampled controls stay distinct.
+    - **Lifecycle:** rollback, truncation, reuse and the decoding that follows, including a later request after a rejection.
+    - **Coverage:** widths 1–16; DEFAULT and FAST_EXACT, each against its own reference; every rejection boundary; the 4K/32K fixtures and the registered 1,000-prompt corpus. Case membership and denominators are fixed before execution. A missing comparison cannot pass, and a diagnostic subset cannot close the gate.
+    - **Verdicts:** reference equality, repeatability and performance are recorded separately.
+  - **Verify cost (A2):** ≤ 1.1× a decode step for k ≤ 4 at 4K and 32K, with the cost curve up to k = 15 published. Turning speculation off at 32K doesn't waive it. Millisecond budgets derived from historical decode rates are illustrative only.
+  - **Prefill and drafting (A3):** prefill unchanged (±1%, using the 32K protocol), and drafting reads no weights.
+  - **Speedup (A4):** ≥ 1.6× on the input-grounded corpus and ≥ 0.98× on the no-match corpus. No-match produces no useful draft to verify.
+  - **Immediate rejection (A5; restored 2026-12-29):** with adaptive drafting on, throughput ≥ 0.98× matched speculation-off throughput on the immediate-rejection workload, at each of 4K and 32K. Immediate rejection exercises a proposed draft rejected at its first position, and its threshold is kept separate from no-match. The run must show actual draft attempts, rejections, width adaptation and disabling decisions, so a permanently disabled drafter cannot pass vacuously.
+  - **Amendments (A6; restored 2026-12-29):** every gate amendment keeps the downside test (throughput ≥ 0.98× on a corpus where drafts are proposed and mostly rejected, adaptive drafting on) and needs the maintainer's approval before the qualification. It records its version, reason, approver, date and the affected runs. Prior results are never reclassified retroactively.
+  - The registration's corpora and workloads (pinned before any timing), its recorded measurements and its order rules stand.
 - **Risks:**
   - **Verify cost grows with k:** past about 5–9 rows a SKINNY pass becomes compute-bound, so long drafts cost more than one step. The adaptive width uses the measured curve.
   - **Multi-row attention (recorded 2026-12-10):** at 32K, 8-row C2.4 attention takes 4.1× one row, and llama.cpp's structure does too. The ≤ 1.1× verify-cost gate needs either a new shared-read multi-row kernel or adaptive drafting that turns off at long context.
+    - The kernel is SPA-2, conditional on EI-IRX-3 (above).
+    - Adaptive drafting that turns off at long context protects throughput but doesn't waive the verify-cost gate (2026-12-29). A fallback that changes acceptance needs its own A6 decision, approved before the run.
   - **Corpus dependence:** speedup depends heavily on the corpus, so pinning it before measuring keeps the gate honest.
 - **Size (relative):** M.
 
@@ -596,7 +632,7 @@ For each family here and in Phases 10–12, give Barista and Cupping the actual 
 
 ### Phase 7: Batched decode across sessions
 
-For shared-read comparisons, keep immutable prefix hits, query-dependent retrieval and actual tile reuse as separate measurements. [Serving and admission](research/shared-reads.md#phase-7-serving) · [KVR controls](research/kv-retrieval.md)
+For shared-read comparisons, keep immutable prefix hits, query-dependent retrieval and actual tile reuse as separate measurements. [Serving and admission](research/shared-reads.md#phase-7-serving) · [KVR controls](research/kv-retrieval.md) · [Cross-request exactness](research/ei-irx.md#phase-7-cross-request-exactness-and-shared-reads)
 
 - **Recorded (2026-12-11): GEMM selection above 16 tokens per pass.** Above 16 tokens, the GEMM path is chosen by the whole packed pass's row count (SKINNY up to 16; TILED, or FP16 reconstruction in the default tier, above), so packed prompts aren't batch-invariant today: the engine's packed prompt ingestion is qualified by tolerance. Batching beyond 16 tokens per pass needs GEMM selection independent of the co-packed rows.
 
@@ -621,6 +657,12 @@ For shared-read comparisons, keep immutable prefix hits, query-dependent retriev
     - **Session appends are unchanged:** they keep chunking from their own first token, as today. No contract version changes.
     - **Limitation:** KV produced by decode (one-row passes, such as an earlier response) isn't eligible for reuse, because cold prefill computes those positions in larger passes and, under Phase 2a's prefill contract, a token's KV bits depend on its history and the prefill chunking.
     - **Who it serves:** in-process agents keep their sessions and don't re-send transcripts, so the cache mainly serves unrelated sessions that share long prompts.
+  - **Cross-request exactness and shared reads (proposed 2026-12-29; SPA-3 and [EI-IRX](research/ei-irx.md#phase-7-cross-request-exactness-and-shared-reads)):**
+    - **Invariance and isolation:** reuse EI-IRX-3's arm design across sessions within the invariance width, and keep causal isolation between sessions.
+    - **Sharing domain:** share prefix reads only inside one authorized sharing domain.
+    - **Baselines and metrics:** keep three baselines separate: independent storage, shared immutable storage with independent reads, and genuinely shared reads. Measure per-request latency as well as aggregate throughput.
+    - **Why sharing may help, and its limit:** sharing historical tiles can cut the logical K+V payload sharply on long common prefixes (arithmetic, not a measured gain). A split-and-merge reduction that alters C2.4's arithmetic order remains unqualified.
+    - The exit gate is unchanged.
   - **Admission:** checked against the KV ceiling.
   - **Step-time cost model (TileKV, arXiv 2612.12029; 2026-12-09):**
     - **Model:** step time = a decode term a + b·C (C the cached-context tokens read), a row term, and an attention term. It counts cached-context reads, which dominate long-context steps.
@@ -708,10 +750,16 @@ For shared-read comparisons, keep immutable prefix hits, query-dependent retriev
   - 6 (Qwen3 blocks, and SentencePiece for Mixtral);
   - 7 (expert rows within the width).
 - **In:**
-  - a router and top-k gating kernel with deterministic tie-breaking;
+  - a router and top-k gating kernel with deterministic tie-breaking, tested with exact ties and near-ties ([invariant I3](research/ei-irx.md#invariants));
   - the existing grouped GEMM per expert;
   - expert-major weight layout;
-  - at most 16 decode rows per expert per pass.
+  - at most 16 decode rows per expert per pass;
+  - **residency independence, conditional ([EI-IRX-4](research/ei-irx.md#ei-irx-4-deterministic-expert-streaming-and-residency), proposed 2026-12-29):**
+    - **When it applies:** only if this phase introduces capped, cold, warm or streamed expert residency.
+    - **Requirement:** resident and capped paths give bit-identical routing (IDs and gating scores) and outputs, with complete keyed routing coverage and deterministic ties.
+    - **Fallback:** the fully resident path stays as reference and fallback.
+    - **Proposed exit addition, pending:** "bit-identical across residency states".
+    - It never blocks dense-model work.
 - **Out:** an SSD tier, unless measurement shows weights larger than memory. Neither target needs one.
 - **Exit gate:**
   - `qualify` records pass for both models;
