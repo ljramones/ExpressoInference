@@ -6,7 +6,7 @@
 |---|---|
 | Which engine, workload and timing boundary qualified? | [Release comparisons, startup, MoE and heterogeneous execution](research/engine-evidence.md) |
 | Can five-row verification or shared-prefix serving reduce time? | [SPA and speculative alternatives](research/shared-reads.md) |
-| Which exactness hazards gate speculative verification, cross-request sharing and MoE residency? | [EI-IRX investigations, the exactness reference and outcomes](research/ei-irx.md) |
+| Which exactness hazards gate speculative verification, cross-request sharing and MoE residency? | [EI-IRX investigations, the exactness reference, outcomes and the Phase 4 gate decisions](research/ei-irx.md) |
 | How much whole-context KV fits at each precision? | [KVC formats, arithmetic, gates and lifecycle](research/kv-compression.md) |
 | Which history must be read, recomputed or retained? | [KVR, external memory and bounded state](research/kv-retrieval.md) |
 | When can a tokenizer or model change enter the engine? | [5x qualification](roadmap.md#phase-5x-shared-tokenizer) · [Dynamic tokenization](roadmap.md#dynamic-tokenization-optional-model-capability) · [NNJava research](https://github.com/ljramones/NNJava/blob/main/docs/roadmap.md) |
@@ -14,25 +14,26 @@
 
 What the measurements found, newest first, with the key numbers, what each finding changed and where its data lives; the phase reports hold the detail. Add an entry whenever a finding changes a decision or disproves an assumption, negative results included, and review the log at each phase gate. Unless an entry says otherwise, figures come from the 40-core Apple M4 Max running Llama 3.1 8B Instruct Q4_K_M, and decision ids (D1–D9) and contract items (C2.1–C2.8) are those of the Phase 2a design (contract v2).
 
-### 2026-12-28: A verifier can roll back cleanly and still disagree with single-token decode (Inferrax, an external system; not EI)
+### 2026-12-28: Inferrax's verifier never matched single-token decode; no additional rollback damage was observed at the tested boundaries (an external system; not EI)
 - Evidence: Inferrax `122c14f`, a Qwen4-35B-A3B 4-bit MoE on the M4 Max, as corrected in the IRX-1R-A1 package.
-  - **Verification:** forced rejection with repair equalled verification without rejection at 89/89 post-window observations. Neither equalled ordinary single-token decode (0/89), and winners changed at 4 of 37 distinct positions.
+  - **Verification:** forced rejection with repair equalled unrejected verification at 89/89 post-window observations. Unrejected verification equalled ordinary single-token decode at 0/89, and winners changed at 4 of 37 unique prompt positions. No additional rollback damage was observed at the tested boundaries. The span-matched rule was inconclusive, and there are no direct hidden-state digests.
   - **Residency:** under a 6 GiB expert cap, logits differed from prompt position 0. The mechanism is unresolved.
 - Consequence:
-  - Ordinary single-token greedy decode is EI's exactness reference for every new path, and a verifier compared with itself does not qualify it.
+  - Ordinary deterministic single-token execution with speculation off is EI's exactness reference for every new path, and a verifier compared with itself does not qualify it.
   - EI-IRX-3 (Phase 4) and EI-IRX-4 (Phase 10, conditional) are proposed.
+  - 2026-12-29: after independent review, the maintainer adopted the Phase 4 gate decisions (A5 and A6 restored, the Bits gate strengthened, EI-IRX-3 planned first). Nothing has run.
   - No EI throughput is inferred.
 - Record: [EI-IRX](research/ei-irx.md); IRX-1R-A1 package SHA-256 `c004041969d50f010ec292d31d6e178a9181dd0361f4e53d1439d1f8f3f03e5b`.
 
 ### 2026-12-26: Five-row SKINNY (R5) and R8 keep every bit at 4K and 32K in both modes; explicit R1 leaves a row unwritten; no qualified timing (SPA-1)
 - Evidence: SPA-1 on the Phase 4 groundwork port.
-  - **Bits:** R5 and R8 kept projection bits at every useful width 1–16, plus integrated parity (full logits, draws, committed KV) at 4K and 32K in DEFAULT and FAST_EXACT. 28/28 frozen logit vectors matched.
+  - **Bits:** R5 and R8 kept projection bits at every useful width 1–16, plus integrated parity (full logits, draws, committed KV) at 4K and 32K in DEFAULT and FAST_EXACT. 28/28 frozen logit vectors matched. No speed claim follows.
   - **R1:** row 1 kept its sentinel `0xa5a5` because R = 1 sets rowBase to zero while the host submits two y-groups.
   - **Timing:** no qualified timing observation; the only R4-A trace ran with the display on.
 - Consequence:
   - R1 is rejected for multi-row use and kept as a negative control.
   - R5's speed is undecided, and a matched R4/R5 comparison with attention fixed is proposed.
-  - The Phase 4 gates are unchanged.
+  - SPA-1 changed no Phase 4 gate.
 - Record: [SPA-1](research/shared-reads.md#spa-1-five-row-skinny); review archive SHA-256 `def96fdb1988d6944075ca4e2dbea0a628b1d7af8b7fe74caaed3f3f27011653`.
 
 ### 2026-12-14: A hardware exp2 would break C2.4's cross-backend bits, and C2.4's software exp costs under 0.05 ms per token today (design rationale, with a caveat for the shared KV read)
