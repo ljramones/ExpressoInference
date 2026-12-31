@@ -4,7 +4,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>org.dynamisengine</groupId>
     <artifactId>expresso-inference</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1-SNAPSHOT</version>
     <name>ExpressoInference</name>
     <description>Standalone Java inference engine for the Llama 3.1 8B Instruct Q4_K_M GGUF on Apple Metal</description>
     <url>https://github.com/ljramones/ExpressoInference</url>
